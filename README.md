@@ -39,7 +39,9 @@ The workflow has these stages:
 - `打包_工程师版/`: tracked PyInstaller launcher, specification, build/smoke scripts, and release notes; generated publish folders stay local and are ignored by Git.
 - `upload.py`: converts uploaded Part files to IGES files for `main1.py`.
 - `JIAOGUAN_HISTORY.md`: 胶管、双夹具和失败原因的合并迭代记录。
-- `PROJECT_CLEANUP_20261028.md`: 运行产物保留/删除清单和本次整理结果。
+- `doc/项目清理记录.md`: 2026-10-14 与 2026-10-28 的运行产物保留/删除记录。
+- `doc/项目技术说明.md`: 源码、参数、调用链和历史多管路架构说明。
+- `doc/版本与变更记录.md`: `constraint-update` 与 `feat/JIAOGUAN` 的版本说明。
 - `PROJECT_STATUS_20261105.md`: 近期工作总结、当前入口说明和本地数据边界。
 
 ## 本地文件维护规则
@@ -48,7 +50,7 @@ The workflow has these stages:
 
 `outputs/<run_id>/` 按运行编号隔离每次多管路结果。运行结束后保留 `manifest.json`、路线/验证 JSON 和需要复盘的诊断文件；`planning_space_checkpoint.json` 只是阶段快照，不能断点续算，完成后可以删除。规划空间 JSON、交互式 HTML 和图片都能由当前代码重新生成，失败或中断的旧运行只保留小型清单与诊断，避免重复占用磁盘。唯一完成运行需要完整保留时，应以其 `manifest.json` 的 `status` 为依据。
 
-当前保留四份有明确用途的运行记录：`outputs/run_20261001/` 是旧单管基线，`outputs/run_20261012/` 是双夹具改动前的四管基线，`outputs/run_20261015_pipe3_final/` 是此前 `feat/pipe3` 的参考结果，`outputs/run_20261028_jiaoguan_doubleclamp_4pipes/` 是当前胶管/双夹具正式四管结果。其他失败、重复或中间运行按 `PROJECT_CLEANUP_20261028.md` 清理。根目录的测点、多管配置和双夹具紧凑审计 JSON独立于 run 目录，继续保留。
+当前保留四份有明确用途的运行记录：`outputs/run_20261001/` 是旧单管基线，`outputs/run_20261012/` 是双夹具改动前的四管基线，`outputs/run_20261015_pipe3_final/` 是此前 `feat/pipe3` 的参考结果，`outputs/run_20261028_jiaoguan_doubleclamp_4pipes/` 是当前胶管/双夹具正式四管结果。其他失败、重复或中间运行按 `doc/项目清理记录.md` 清理。根目录的测点、多管配置和双夹具紧凑审计 JSON独立于 run 目录，继续保留。
 
 清理前先执行 `git status --short --branch`；不要使用 `git clean -xdf`，因为它会连同本地 CAD、模型和运行结果一起删除。清理后使用 `python -m pytest -q tests`、OCC Python 的 `py_compile` 和 `git diff --check` 验证代码边界。Git 提交只记录源码、测试和维护文档，不把本地二进制 CAD 或 `outputs/` 运行产物加入版本库。
 
@@ -291,7 +293,7 @@ to `base/`. Existing `.igs` files are kept unless `--overwrite` is used.
 
 `main_point.py` requires CATIA and `pycatia`. By default it reads the geometrical set named `point` from the active CATPart and updates the four active coordinate assignments in `settings.py`. Use `--no-write-settings` for print-only mode, `--documents` to list open CATIA documents, or `--document` to select a specific CATPart.
 
-The `feat/JIAOGUAN` branch records the current air-conditioning, hose, and clamp constraint changes in [JIAOGUAN_HISTORY.md](JIAOGUAN_HISTORY.md) and [doc/版本说明-JIAOGUAN.md](doc/版本说明-JIAOGUAN.md).
+The `feat/JIAOGUAN` branch records the current air-conditioning, hose, and clamp constraint changes in [JIAOGUAN_HISTORY.md](JIAOGUAN_HISTORY.md) and [doc/版本与变更记录.md](doc/版本与变更记录.md).
 
 ## Notes
 
