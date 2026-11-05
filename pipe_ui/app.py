@@ -167,8 +167,32 @@ class Workbench:
             raise ValueError("规划后不能更换端点，请重新导入工程")
         points = measure_sources(args["sources"])
         ids = {p["pipe_id"] for p in points["pipes"]}
-        if self.config and ids == {p.pipe_id for p in self.config.pipes}:
+        configured_ids = {p.pipe_id for p in self.config.pipes} if self.config else set()
+        if self.config and ids == configured_ids:
             config = merge_measured_points(self.config, points)
+        elif self.config and ids and ids < configured_ids:
+            selected_pipes = tuple(p for p in self.config.pipes if p.pipe_id in ids)
+            selected_clamps = tuple(
+                clamp for clamp in self.config.double_clamps
+                if clamp.pipe_a in ids and clamp.pipe_b in ids
+            )
+            configured_guardians = {
+                guardian.name
+                for pipe in selected_pipes
+                for guardian in pipe.required_hangers
+            }
+            measured_guardians = {
+                guardian.get("name")
+                for guardian in points["guardians"]
+            }
+            if measured_guardians.difference(configured_guardians):
+                raise ValueError("新点组包含挂点但没有明确的管路归属配置。请先提供挂点绑定，软件不会按名字猜测。")
+            subset = RunConfig(
+                selected_pipes,
+                metadata=self.config.metadata,
+                double_clamps=selected_clamps,
+            )
+            config = merge_measured_points(subset, points)
         else:
             if points["guardians"]:
                 raise ValueError("新点组包含挂点但没有明确的管路归属配置。请先提供挂点绑定，软件不会按名字猜测。")

@@ -341,7 +341,7 @@ $("resultStep").onclick=()=>{
 };
 $("chooseModel").onclick=()=>job("choose_model",{},"请选择环境模型…");
 $("readCatia").onclick=async()=>{const result=await job("catia_sources",{},"正在识别 CATIA 管路点组…");if(!result?.sources)return;sourceChoices=result.sources;$("sourceList").replaceChildren();
-  sourceChoices.forEach((source,i)=>{const label=element("label"),check=element("input");check.type="checkbox";check.value=i;check.checked=source.document===sourceChoices[0].document;label.append(check,document.createTextNode(" "+source.document+" / "+source.body),element("small",source.pipe_ids.join("、")));$("sourceList").append(label);});$("sourceDialog").showModal();};
+  sourceChoices.forEach((source,i)=>{const label=element("label"),check=element("input");check.type="checkbox";check.value=i;check.checked=i===0;label.append(check,document.createTextNode(" "+source.document+" / "+source.body),element("small",source.pipe_ids.join("、")));$("sourceList").append(label);});$("sourceDialog").showModal();};
 $("sourceConfirm").onclick=()=>{const sources=[...$("sourceList").querySelectorAll("input:checked")].map(input=>sourceChoices[Number(input.value)]);$("sourceDialog").close();job("import_catia",{sources},"正在读取管路起终点与固定约束…");};
 $("sourceCancel").onclick=()=>$("sourceDialog").close();
 $("hangerDemo").onclick=()=>$("demoDialog").showModal();$("demoClose").onclick=()=>$("demoDialog").close();

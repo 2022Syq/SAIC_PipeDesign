@@ -130,6 +130,59 @@ class PipeUiTests(unittest.TestCase):
             self.assertEqual(app.space_path, "original-space.json")
             self.assertEqual(app.routes[0]["segments"], route["segments"])
 
+    def test_importing_one_configured_pipe_keeps_its_binding(self):
+        from pipe_ui.app import Workbench
+        pipes = [straight_pipe("PIPE_01", guardian=True)[0]]
+        pipes.extend(straight_pipe(f"PIPE_0{index}", y=index * 50)[0] for index in range(2, 5))
+        app = Workbench.__new__(Workbench)
+        app.stage = "configure"
+        app.config = RunConfig(tuple(pipes))
+        app.routes = []
+        app.space_path = None
+        app.models_by_pipe = {}
+        app.point_source = "original-points.json"
+        points = {
+            "pipes": [{
+                "pipe_id": "PIPE_01",
+                "start": [10, 0, 0],
+                "goal": [610, 0, 0],
+                "start_dir": [20, 0, 0],
+                "goal_dir": [620, 0, 0],
+            }],
+            "guardians": [{"name": "GUADIAN_01#1", "point": [310, 0, 0]}],
+        }
+        with tempfile.TemporaryDirectory() as directory, patch("pipe_ui.app.OUTPUT", Path(directory)), \
+                patch("pipe_ui.app.measure_sources", return_value=points):
+            app.do_import_catia({"sources": [{"document": "product.CATPart"}]})
+        self.assertEqual([pipe.pipe_id for pipe in app.config.pipes], ["PIPE_01"])
+        self.assertEqual(app.config.pipes[0].required_hangers[0].name, "GUADIAN_01#1")
+        self.assertEqual(app.config.pipes[0].required_hangers[0].point, (310.0, 0.0, 0.0))
+
+    def test_importing_one_configured_pipe_rejects_unbound_guardian(self):
+        from pipe_ui.app import Workbench
+        pipe = straight_pipe("PIPE_01", guardian=True)[0]
+        other = straight_pipe("PIPE_02", y=50)[0]
+        app = Workbench.__new__(Workbench)
+        app.stage = "configure"
+        app.config = RunConfig((pipe, other))
+        app.routes = []
+        app.space_path = None
+        app.models_by_pipe = {}
+        points = {
+            "pipes": [{
+                "pipe_id": "PIPE_01",
+                "start": [10, 0, 0],
+                "goal": [610, 0, 0],
+                "start_dir": [20, 0, 0],
+                "goal_dir": [620, 0, 0],
+            }],
+            "guardians": [{"name": "GUADIAN_99#1", "point": [310, 0, 0]}],
+        }
+        with patch("pipe_ui.app.measure_sources", return_value=points):
+            with self.assertRaisesRegex(ValueError, "没有明确的管路归属"):
+                app.do_import_catia({"sources": [{"document": "product.CATPart"}]})
+        self.assertEqual([item.pipe_id for item in app.config.pipes], ["PIPE_01", "PIPE_02"])
+
     def test_step_three_is_unavailable_before_any_completed_result(self):
         from pipe_ui.app import Workbench
         app = Workbench.__new__(Workbench)
