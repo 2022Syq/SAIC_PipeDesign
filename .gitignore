@@ -19,8 +19,9 @@ model/
 #高压线的参考文件
 /hvwire-route-generation
 /hvwire
-#所有文件
-doc/
+# 本地文档附件与草稿；正式 Markdown 文档默认可跟踪
+/doc/documentation_drafts/
+/doc/research_machine_tool_linear_motor.md
 #输出
 outputs/
 *.CATPart
