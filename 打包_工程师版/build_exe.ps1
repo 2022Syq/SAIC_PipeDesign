@@ -1,0 +1,85 @@
+﻿param(
+    [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
+    [switch]$SkipCadData,
+    [string]$PublishFolder = "发布"
+)
+
+$ErrorActionPreference = "Stop"
+$packageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$projectRoot = Split-Path -Parent $packageRoot
+$spec = Join-Path $packageRoot "管路工作台.spec"
+$buildRoot = Join-Path $packageRoot "构建临时"
+$publishRoot = Join-Path $packageRoot $PublishFolder
+$publishApp = Join-Path $publishRoot "管路工作台"
+
+if (-not (Test-Path -LiteralPath $Python)) {
+    throw "找不到 OCC Python：$Python。请用 -Python 指定实际解释器。"
+}
+
+& $Python -c "import OCC, numpy, shapely, matplotlib, win32com, pycatia; print('依赖检查通过')"
+if ($LASTEXITCODE -ne 0) { throw "OCC Python 的项目依赖检查失败。" }
+
+& $Python -m pip install "pyinstaller>=6.16,<7"
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 安装失败。" }
+
+if (Test-Path -LiteralPath $buildRoot) {
+    Remove-Item -LiteralPath $buildRoot -Recurse -Force
+}
+if (Test-Path -LiteralPath $publishRoot) {
+    Remove-Item -LiteralPath $publishRoot -Recurse -Force
+}
+New-Item -ItemType Directory -Path $publishRoot -Force | Out-Null
+
+& $Python -m PyInstaller --noconfirm --clean --distpath $publishRoot --workpath $buildRoot $spec
+if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败。" }
+
+# Keep the MKL core used by the frozen NumPy build. These optional groups are
+# not needed by this workbench and were removed successfully in isolated
+# worker checks: vector math, MPI/ScaLAPACK, and distributed CDFT support.
+$optionalMklPatterns = @("mkl_vml_*.dll", "mkl_blacs_*.dll", "mkl_scalapack_*.dll", "mkl_cdft_core*.dll")
+foreach ($pattern in $optionalMklPatterns) {
+    $files = Get-ChildItem -LiteralPath (Join-Path $publishApp "_internal") -Recurse -File -Filter $pattern -ErrorAction SilentlyContinue
+    if ($files) {
+        $files | Remove-Item -Force
+    }
+}
+
+# Keep editable project data outside the frozen _internal directory.
+$dataDirs = @("base", "upload", "outputs", "pipe_ui")
+foreach ($dir in $dataDirs) {
+    New-Item -ItemType Directory -Path (Join-Path $publishApp $dir) -Force | Out-Null
+}
+Copy-Item -LiteralPath (Join-Path $projectRoot "pipe_ui\static") -Destination (Join-Path $publishApp "pipe_ui") -Recurse -Force
+
+if (-not $SkipCadData) {
+    $baseSource = Join-Path $projectRoot "base"
+    if (Test-Path -LiteralPath $baseSource) {
+        Copy-Item -Path (Join-Path $baseSource "*") -Destination (Join-Path $publishApp "base") -Recurse -Force
+    }
+}
+
+$outputPath = Join-Path $publishApp "outputs"
+foreach ($name in @("multi_pipe_config_20261010.json", "measured_points_20261010.json")) {
+    $source = Join-Path $projectRoot ("outputs\" + $name)
+    if (Test-Path -LiteralPath $source) {
+        Copy-Item -LiteralPath $source -Destination $outputPath -Force
+    }
+}
+
+@("工程师可把新的 IGS/STEP/STL 输入放入 base；CATIA 导入会在 upload/base 中生成本地文件。", "发布包由根目录源码构建，源码和现有 outputs 不会被修改。") |
+    Set-Content -LiteralPath (Join-Path $publishApp "base\使用说明.txt") -Encoding UTF8
+@("请将待转换的 CATPart/CATProduct 放在此目录，或直接在工作台选择环境模型。", "需要 CATIA 时，工程师电脑仍须安装 CATIA。") |
+    Set-Content -LiteralPath (Join-Path $publishApp "upload\使用说明.txt") -Encoding UTF8
+
+$readme = Join-Path $packageRoot "发布说明.md"
+if (Test-Path -LiteralPath $readme) {
+    Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
+}
+
+# Keep only the reviewable publish directory; PyInstaller's intermediate
+# analysis files are disposable and are recreated on the next build.
+if (Test-Path -LiteralPath $buildRoot) {
+    Remove-Item -LiteralPath $buildRoot -Recurse -Force
+}
+
+Write-Host "发布完成：$publishApp"
