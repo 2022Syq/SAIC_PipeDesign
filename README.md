@@ -16,9 +16,9 @@ The workflow has these stages:
 5. `main4.py` creates a CATIA CATPart from one engineered pipe route using line and arc centerline segments.
 6. `main_point.py` measures four CATIA helper points for route endpoint settings.
 
-`multi_pipeline.py` is the canonical entry point for the current four-pipe workflow. It reads the measured-point JSON and multi-pipe configuration, keeps one accepted route per pipe, applies GUADIAN and double-clamp constraints, and writes the route JSON/HTML plus CATIA parts when enabled.
+`multi_pipeline.py` is the canonical command-line entry point for multi-pipe planning. It reads a measured-point JSON and pipe configuration, keeps one accepted route per pipe, applies GUADIAN and double-clamp constraints, and writes route JSON/HTML plus CATIA parts when enabled. The engineer workbench uses this same runner through `pipe_ui/plan_worker.py`.
 
-`pipeline.py` remains the legacy single-pipe staged workflow. It is kept for historical comparison and single-route debugging; do not use it for the current four-pipe deliverable. The measured CATIA helper points are written to `settings.py` before the legacy planning stages start. Use `--centerline-only` when the final CATIA stage should create only the route centerline.
+`pipeline.py` remains the legacy single-pipe workflow for historical comparison and single-route debugging; it is not the current multi-pipe runner. The measured CATIA helper points are written to `settings.py` before its stages start. Use `--centerline-only` when its final CATIA stage should create only the route centerline.
 
 ## Project Layout
 
@@ -36,9 +36,11 @@ The workflow has these stages:
 - `main_point.py`: reads helper points from a CATIA geometrical set and prints `settings.py` endpoint coordinates.
 - `multi_pipeline.py`: canonical four-pipe runner with one final route per pipe, GUADIAN/double-clamp acceptance, local hose/sleeve geometry, HTML, and CATIA export.
 - `pipeline.py`: legacy single-pipe staged runner retained for historical comparison.
+- `打包_工程师版/`: tracked PyInstaller launcher, specification, build/smoke scripts, and release notes; generated publish folders stay local and are ignored by Git.
 - `upload.py`: converts uploaded Part files to IGES files for `main1.py`.
 - `JIAOGUAN_HISTORY.md`: 胶管、双夹具和失败原因的合并迭代记录。
 - `PROJECT_CLEANUP_20261028.md`: 运行产物保留/删除清单和本次整理结果。
+- `PROJECT_STATUS_20261105.md`: 近期工作总结、当前入口说明和本地数据边界。
 
 ## 本地文件维护规则
 
@@ -48,7 +50,7 @@ The workflow has these stages:
 
 当前保留四份有明确用途的运行记录：`outputs/run_20261001/` 是旧单管基线，`outputs/run_20261012/` 是双夹具改动前的四管基线，`outputs/run_20261015_pipe3_final/` 是此前 `feat/pipe3` 的参考结果，`outputs/run_20261028_jiaoguan_doubleclamp_4pipes/` 是当前胶管/双夹具正式四管结果。其他失败、重复或中间运行按 `PROJECT_CLEANUP_20261028.md` 清理。根目录的测点、多管配置和双夹具紧凑审计 JSON独立于 run 目录，继续保留。
 
-清理前先执行 `git status --short --branch`；不要使用 `git clean -xdf`，因为它会连同本地 CAD、模型和运行结果一起删除。清理后使用 `python -m pytest -q`、OCC Python 的 `py_compile` 和 `git diff --check` 验证代码边界。Git 提交只记录源码、测试和维护文档，不把本地二进制 CAD 或 `outputs/` 运行产物加入版本库。
+清理前先执行 `git status --short --branch`；不要使用 `git clean -xdf`，因为它会连同本地 CAD、模型和运行结果一起删除。清理后使用 `python -m pytest -q tests`、OCC Python 的 `py_compile` 和 `git diff --check` 验证代码边界。Git 提交只记录源码、测试和维护文档，不把本地二进制 CAD 或 `outputs/` 运行产物加入版本库。
 
 ## Environment
 
@@ -56,7 +58,7 @@ The project expects an environment with OpenCascade/pythonocc support.
 
 Install the Python dependencies listed in `requirements.txt`. If using conda, install `pythonocc-core` from a conda channel that provides it.
 
-Example run order:
+For step-by-step debugging of the legacy single-pipe stages:
 
 ```powershell
 python upload.py
@@ -66,10 +68,10 @@ python main3.py
 python main4.py --case1
 ```
 
-Complete automatic workflow:
+For the current multi-pipe command-line workflow, supply local configuration and measured-point files (the example files below are ignored by Git and exist only in this workspace):
 
 ```powershell
-python pipeline.py
+python multi_pipeline.py outputs\multi_pipe_config_20261010.json --points outputs\measured_points_20261010.json --run-id run-001 --skip-catia
 ```
 
 Generated route files are written to `outputs/`.
