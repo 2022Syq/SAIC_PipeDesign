@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -64,7 +66,18 @@ def _children(obj: Any, *collection_names: str) -> Iterable[Any]:
 
 def _safe_stem(value: str) -> str:
     text = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", str(value)).strip("_")
-    return text or "environment_part"
+    return (text or "environment_part")[:80]
+
+
+def _display_label(value: str) -> str:
+    """Reduce CATIA instance paths to a readable leaf label.
+
+    CATIA often returns a full product occurrence path from Body.Name.  The
+    complete value remains in source_ref/container_path; the selector only
+    needs the leaf component name.
+    """
+    pieces = [piece.strip() for piece in str(value).replace("/", "\\").split("\\") if piece.strip()]
+    return pieces[-1] if pieces else "未命名零件"
 
 
 def _stable_id(source: Path, source_ref: str) -> str:
@@ -114,13 +127,30 @@ def _geometry_items(container: Any) -> list[Any]:
     return []
 
 
+def _type_name(item: Any) -> str:
+    ole = _value(item, "_oleobj_")
+    type_info = _value(ole, "GetTypeInfo")
+    if callable(type_info):
+        try:
+            documentation = type_info().GetDocumentation(-1)
+            if documentation and documentation[0]:
+                return str(documentation[0])
+        except Exception:
+            pass
+    return type(item).__name__
+
+
 def _is_reference_geometry(item: Any) -> bool:
     """Return true for datum points/lines that must not become obstacles."""
-    text = " ".join(str(value) for value in (
-        type(item).__name__, _value(item, "Type", "type", default=""),
-        _value(item, "Name", "name", default=""),
-    )).casefold()
-    return any(token in text for token in ("point", "line", "axis", "datum"))
+    type_name = _type_name(item).casefold()
+    if any(token in type_name for token in (
+        "point", "line", "axis", "direction", "datum", "hybridshapeplane",
+    )):
+        return True
+    name = str(_value(item, "Name", "name", default="")).casefold()
+    return any(token in name for token in (
+        "点", "直线", "曲线", "轴", "基准面", "point", "line", "axis", "datum",
+    ))
 
 
 def _shape_count(container: Any) -> int:
@@ -134,14 +164,24 @@ def _shape_count(container: Any) -> int:
 
 def _is_visible(document: Any, obj: Any) -> bool:
     """Read CATIA's show flag; unreadable flags are treated as visible."""
+    # A few CATIA releases expose the flag directly.  Reading it avoids a
+    # Selection round trip for every one of the thousands of bodies in a
+    # vehicle Part.  CATIA V5 Body objects commonly do not expose that
+    # property, so VisProperties remains the authoritative fallback.
+    for attr in ("Visible", "visible", "Show", "show"):
+        try:
+            value = getattr(obj, attr)
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, (int, float)) and value in (0, 1):
+                return bool(value)
+        except Exception:
+            pass
     selection = _value(document, "Selection", "selection")
     if selection is None:
         return True
     try:
         selection.Clear()
-    except Exception:
-        pass
-    try:
         selection.Add(obj)
         props = _value(selection, "VisProperties", "vis_properties")
         if props is None:
@@ -151,6 +191,7 @@ def _is_visible(document: Any, obj: Any) -> bool:
             result = result[0] if result else 1
         return int(result) != 0
     except Exception:
+        # A visibility query must never make an otherwise valid body vanish.
         return True
     finally:
         try:
@@ -164,15 +205,29 @@ def _source_document(catia: Any, source: Path):
     documents = _value(catia, "Documents", "documents")
     if documents is None:
         raise RuntimeError("CATIA 未提供 Documents 集合，无法读取环境零件")
-    source_full = str(source.resolve()).casefold()
+    source_resolved = source.resolve()
+
+    def matches(document: Any) -> bool:
+        full_name = str(_value(document, "FullName", "full_name", default="") or "")
+        if full_name:
+            try:
+                if Path(full_name).resolve() == source_resolved:
+                    return True
+            except (OSError, ValueError):
+                pass
+        return not full_name and _name(document).casefold() == source.name.casefold()
+
+    # The active document is usually the one the engineer selected.  Checking
+    # it first avoids walking every open CATIA document (large sessions can
+    # contain dozens of linked Parts and Products).
+    active = _value(catia, "ActiveDocument", "active_document")
+    if active is not None and matches(active):
+        return active, False
     for index in range(1, _count(documents) + 1):
         document = _item(documents, index)
         if document is None:
             continue
-        full_name = str(_value(document, "FullName", "full_name", default="") or "")
-        if full_name and Path(full_name).resolve() == source.resolve():
-            return document, False
-        if _name(document).casefold() == source.name.casefold() and not full_name:
+        if matches(document):
             return document, False
     try:
         return documents.Open(str(source)), True
@@ -196,10 +251,14 @@ def _discover(catia: Any, source: Path) -> tuple[Any, bool, list[dict[str, Any]]
         _close_if_owned(document, owned)
         raise ValueError(f"环境文件不是可读取的 CATPart：{source.name}")
 
+    # Bodies are kept as top-level selectable solids.  HybridBodies may hold
+    # nested surface sets, so include those descendants as well; reference
+    # points/lines are removed by _shape_count before they reach the manifest.
     candidates: list[tuple[Any, str]] = []
     for container, path in _iter_top_containers(part):
         candidates.append((container, path))
-        candidates.extend(_iter_nested(container, path))
+        if path.startswith("HybridBody/"):
+            candidates.extend(_iter_nested(container, path))
 
     parts: list[dict[str, Any]] = []
     seen_refs: set[str] = set()
@@ -211,7 +270,7 @@ def _discover(catia: Any, source: Path) -> tuple[Any, bool, list[dict[str, Any]]
         # accidentally resolve a same-named Body from another CATPart.
         full_ref = f"{source.resolve()}::{source_ref}"
         seen_refs.add(source_ref)
-        label = _name(container, source_ref.rsplit("/", 1)[-1])
+        label = _display_label(_name(container, source_ref.rsplit("/", 1)[-1]))
         parts.append({
             "id": _stable_id(source, full_ref),
             "label": label,
@@ -221,6 +280,26 @@ def _discover(catia: Any, source: Path) -> tuple[Any, bool, list[dict[str, Any]]
             "container_type": type(container).__name__,
             "geometry_count": _shape_count(container),
         })
+    labels: dict[str, list[dict[str, Any]]] = {}
+    for item in parts:
+        labels.setdefault(item["label"].casefold(), []).append(item)
+    for duplicates in labels.values():
+        if len(duplicates) < 2:
+            continue
+        for item in duplicates:
+            path_parts = [piece for piece in re.split(r"[\\/]", item["container_path"]) if piece]
+            parent = path_parts[-2] if len(path_parts) > 1 else "CATIA 零件"
+            item["label"] = f"{_display_label(parent)} / {item['label']}"
+        parent_groups: dict[str, list[dict[str, Any]]] = {}
+        for item in duplicates:
+            parent_groups.setdefault(item["label"].casefold(), []).append(item)
+        # The same leaf and parent can repeat for patterned instances. Keep
+        # those options distinguishable while the full occurrence path stays
+        # available in the manifest for update targeting.
+        for repeated in parent_groups.values():
+            if len(repeated) > 1:
+                for index, item in enumerate(repeated, start=1):
+                    item["label"] = f"{item['label']} ({index})"
     if not parts:
         _close_if_owned(document, owned)
         raise ValueError(f"CATPart 中没有可见实体或曲面零件：{source.name}")
@@ -236,19 +315,18 @@ def _catia_client():
 
 
 def _catia_application():
-    client = _catia_client()
     try:
-        # Prefer the already open CATIA session.  Dispatch may start a second
-        # CATIA process and block while the first process owns the document.
-        getter = getattr(client, "GetActiveObject", None)
-        if getter is not None:
-            try:
-                return getter("CATIA.Application")
-            except Exception:
-                pass
-        return client.Dispatch("CATIA.Application")
-    except Exception as exc:
-        raise RuntimeError("无法连接本机 CATIA.Application，请确认 CATIA 已安装并可用") from exc
+        # pycatia's Dispatch wrapper connects to the running CATIA process
+        # reliably on Windows.  Its underlying COM object is still accepted
+        # by the late-bound Automation calls below.
+        from pycatia import catia
+        return catia().com_object
+    except Exception as pycatia_error:
+        client = _catia_client()
+        try:
+            return client.Dispatch("CATIA.Application")
+        except Exception as exc:
+            raise RuntimeError("无法连接本机 CATIA.Application，请确认 CATIA 已安装并可用") from exc
 
 
 def inspect_environment(source: str | Path) -> dict[str, Any]:
@@ -280,10 +358,18 @@ def _paste_export(catia: Any, source_document: Any, container: Any, target: Path
         if source_selection is None or target_selection is None or target_part is None:
             raise RuntimeError("CATIA 文档不支持 Selection/PasteSpecial 导出")
         source_selection.Clear()
-        source_selection.Add(container)
+        hybrid_shapes = _value(container, "HybridShapes", "hybrid_shapes")
+        source_objects = [item for item in _geometry_items(container)
+                          if not _is_reference_geometry(item)] if hybrid_shapes is not None else []
+        if source_objects:
+            for source_object in source_objects:
+                source_selection.Add(source_object)
+        else:
+            source_selection.Add(container)
         source_selection.Copy()
         target_selection.Clear()
-        target_selection.Add(target_part)
+        target_body = _item(_value(target_part, "Bodies", "bodies"), 1)
+        target_selection.Add(target_body or target_part)
         pasted = False
         for mode in ("CATPrtResultWithOutLink", "CATPrtResult"):
             try:
@@ -299,7 +385,25 @@ def _paste_export(catia: Any, source_document: Any, container: Any, target: Path
         except Exception:
             pass
         target.parent.mkdir(parents=True, exist_ok=True)
-        temporary.ExportData(str(target), "igs")
+        # CATIA V5's IGES exporter rejects Unicode characters anywhere in its
+        # SaveAs path.  Export under the ASCII-only system temp directory,
+        # then copy the finished neutral file to the user's Unicode workspace.
+        ascii_dir = Path(tempfile.gettempdir()).resolve()
+        if not str(ascii_dir).isascii():
+            ascii_dir = Path("C:/v2_catia_export_tmp")
+        ascii_dir.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(prefix="wp_part_", suffix=".igs",
+                                             dir=ascii_dir, delete=False)
+        ascii_target = Path(handle.name)
+        handle.close()
+        ascii_target.unlink(missing_ok=True)
+        try:
+            temporary.ExportData(str(ascii_target), "igs")
+            if not ascii_target.is_file() or ascii_target.stat().st_size == 0:
+                raise RuntimeError(f"CATIA IGES 导出没有生成有效文件：{target.name}")
+            shutil.copy2(ascii_target, target)
+        finally:
+            ascii_target.unlink(missing_ok=True)
     finally:
         try:
             source_selection.Clear()
