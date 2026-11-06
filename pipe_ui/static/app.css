@@ -60,6 +60,19 @@ h2 { font-size: 15px; margin: 0; color: #253f43; font-weight: 700; }
 h3 { font-size: 12px; margin: 16px 0 8px; }
 .muted { font-size: 12px; color: var(--muted); }
 .hint { font-size: 12px; line-height: 1.75; color: var(--muted); margin: 9px 0 0; overflow-wrap: anywhere; }
+.field-label { display: block; margin: 9px 0 5px; font-size: 12px; color: #496461; }
+#partPanel { background: #f0f6f3; }
+#partPanel select { width: 100%; padding: 7px 8px; border: 1px solid #a9c4bb; border-radius: 4px; background: #fff; color: #304e51; }
+#partRuleEditor { margin-top: 10px; padding-top: 8px; border-top: 1px solid #cfdfd8; }
+#partRuleEditor>summary { font-weight: 600; }
+.part-number { display: block; width: 100%; padding: 7px 8px; border: 1px solid #a9c4bb; border-radius: 4px; background: #fff; color: #304e51; font-variant-numeric: tabular-nums; }
+#partPanel input,#partPanel select { accent-color: var(--accent); caret-color: var(--accent); }
+#partPanel input:disabled,#partPanel select:disabled { color: #566b64; background: #e8eeeb; opacity: 1; }
+#partActions,#partRuleActions { margin-top: 12px; }
+.check-label { display: flex; align-items: center; gap: 7px; margin: 11px 0; font-size: 12px; color: #496461; }
+.check-label input { flex-shrink: 0; }
+#partRuleNotice { min-height: 21px; }
+#modelSelection { position: absolute; left: 24px; right: 24px; bottom: 59px; width: fit-content; max-width: calc(100% - 48px); padding: 8px 11px; background: #e6f4ef; color: #174f47; border: 1px solid #8dbcae; border-radius: 4px; overflow-wrap: anywhere; pointer-events: none; }
 .project-meta { display: grid; grid-template-columns: 44px minmax(0,1fr); gap: 7px 10px; margin: 0; font-size: 12px; line-height: 1.6; }
 .project-meta dt { color: var(--muted); }
 .project-meta dd { margin: 0; overflow-wrap: anywhere; }

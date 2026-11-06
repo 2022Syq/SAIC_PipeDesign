@@ -307,7 +307,7 @@ def _shared_space_bounds(pipes: list[Any]) -> tuple[list[float], list[float], fl
     return start, goal, radius
 
 
-def planning_space_cache_key(model_dir: str | Path, pipes: list[Any]) -> str:
+def planning_space_cache_key(model_dir: str | Path, pipes: list[Any], *, component_rules=None) -> str:
     """Return a key for the CAD and geometric inputs that define a space."""
     import settings
 
@@ -336,6 +336,8 @@ def planning_space_cache_key(model_dir: str | Path, pipes: list[Any]) -> str:
         )
         if hasattr(settings, name)
     }
+    if component_rules is not None:
+        geometry_settings["SPECIAL_COMPONENT_RULES"] = component_rules
     payload = {
         "model_dir": str(model_dir),
         "files": files,

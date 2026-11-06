@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import settings
@@ -15,8 +16,12 @@ def main():
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--reuse-space-json", type=Path)
+    parser.add_argument("--part-rules", type=Path)
     args = parser.parse_args()
     settings.BASE_STEP_DIR = args.model_dir
+    settings.ENVIRONMENT_CACHE_DIR = args.output_root.parent / "environment_cache"
+    if args.part_rules:
+        settings.SPECIAL_COMPONENT_RULES = json.loads(args.part_rules.read_text(encoding="utf-8"))
     run_multi_pipe(args.config, output_root=args.output_root, run_id=args.run_id,
                    skip_catia=True, write_html=False,
                    reuse_space_json=args.reuse_space_json)

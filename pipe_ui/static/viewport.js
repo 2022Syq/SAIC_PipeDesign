@@ -60,7 +60,9 @@ class ModelViewport {
     if (binary.byteLength !== 8+n*24+t*12) throw Error("数模网格数据不完整："+item.name);
     const vertices=new Float32Array(binary,8,n*6), indices=new Uint32Array(binary,8+n*24,t*3);
     const mesh=this.upload(vertices,indices);
+    const previous=this.models.get(item.id);
     this.models.set(item.id,{...item,...mesh,vertices,indices,visible:true,opacity:.45,offset:[0,0,0]});
+    if(previous)this.dispose(previous);
   }
   isOccluded(point,camera) {
     // A click ray begins at the centreline and points toward the camera.
@@ -159,7 +161,7 @@ class ModelViewport {
     const colors={guide_surface:[.32,.66,.82],obstacle:[.64,.68,.72],existing_hv:[.94,.61,.27],pipe:[.6,.78,.58],ignore:[.5,.5,.5]};
     const render=(mesh,color,alpha)=>{gl.uniform3fv(u.translation,mesh.offset||[0,0,0]);gl.uniform4f(u.color,...color,alpha);gl.bindVertexArray(mesh.vao);gl.drawElements(gl.TRIANGLES,mesh.count,gl.UNSIGNED_INT,0);};
     const models=[...this.models.values()].filter(m=>m.visible&&m.opacity>0);
-    for(const m of models.filter(m=>m.opacity>=.999)) render(m,colors[m.role]||[.69,.58,.76],1);
+    for(const m of models.filter(m=>m.opacity>=.999)) render(m,m.selected?[.05,.62,.56]:(colors[m.role]||[.69,.58,.76]),1);
     // Opaque routes participate in CAD depth testing; x-ray routes are drawn last.
     const renderRoutes=()=>{
       // A display-only shell adds a constant screen-width selection outline.
@@ -200,7 +202,7 @@ class ModelViewport {
     gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
     const depth=m=>m.bounds[0].reduce((s,v,i)=>s+((v+m.bounds[1][i])*.5+(m.offset?.[i]||0))*camera.depth[i],0);
     for(const m of models.filter(m=>m.opacity<.999).sort((a,b)=>depth(a)-depth(b)))
-      render(m,colors[m.role]||[.69,.58,.76],m.opacity);
+      render(m,m.selected?[.05,.62,.56]:(colors[m.role]||[.69,.58,.76]),m.selected?Math.max(.42,m.opacity):m.opacity);
     gl.depthMask(true); gl.disable(gl.BLEND);
     if(xray) {gl.clear(gl.DEPTH_BUFFER_BIT);renderRoutes();}
     gl.bindVertexArray(null);

@@ -19,6 +19,8 @@ from __future__ import annotations # Python 3.7 及更早版本中，**类型注
 from dataclasses import dataclass # 数据类装饰器, 当普通类要手动写 `__init__`、`__repr__`、`__eq__`时，这里可以直接省掉
 from pathlib import Path # `pathlib` 是 Python 内置的**面向对象文件路径库**，替代老式的 `os.path`
 
+from environment_cache import GeometryCache, mesh_cache_key
+
 
 @dataclass
 class StepComponent:
@@ -42,6 +44,8 @@ class StepComponent:
     shape: object | None = None
     # 统一的三角网格字典；不网格化时保持 None。
     mesh: dict | None = None
+    geometry_cache_key: str | None = None
+    mesh_cache_hit: bool = False
 
 
 # 扫描 CAD 输入目录时允许的后缀；元组便于在循环中复用。
@@ -458,13 +462,11 @@ def component_rule(step_path: Path, settings) -> tuple[str, float, bool]:
     return "obstacle", float(settings.DEFAULT_OBSTACLE_CLEARANCE), bool(settings.DEFAULT_COMPONENT_SOLID)
 
 
-def load_components(settings, with_shape: bool = True, with_mesh: bool = True) -> tuple[list[StepComponent], list[StepComponent]]:
+def load_components(settings, with_shape: bool = True, with_mesh: bool = True, geometry_cache: GeometryCache | None = None) -> tuple[list[StepComponent], list[StepComponent]]:
     """扫描并加载组件，返回 ``(有效组件, 忽略组件)`` 两个列表。
 
     ``with_shape`` 控制是否读取原始 CAD 几何，``with_mesh`` 控制是否继续生成
-    三角网格。若 ``with_mesh`` 为 True，即使 ``with_shape`` 为 False 也必须先读取
-    Shape，因为网格化需要几何输入；原实现的条件判断因此保持为
-    ``with_shape or with_mesh``。
+    三角网格。缓存命中且不需要原始 Shape 时，可跳过 CAD 读取和网格化。
     """
 
     # 分别保存参与规划的组件和规则标记为 ignore 的组件。
@@ -492,13 +494,20 @@ def load_components(settings, with_shape: bool = True, with_mesh: bool = True) -
             ignored.append(comp)
             continue
 
-        # 生成网格也依赖原始 Shape，因此任一读取开关为真时都先读 CAD。
-        if with_shape or with_mesh:
+        if with_mesh and geometry_cache is not None:
+            comp.geometry_cache_key = mesh_cache_key(path, settings.MESH_LINEAR_DEFLECTION, settings.MESH_ANGULAR_DEFLECTION)
+            comp.mesh = geometry_cache.load_mesh(comp.geometry_cache_key)
+            comp.mesh_cache_hit = comp.mesh is not None
+            if comp.mesh_cache_hit:
+                print(f"[CACHE] {path.name}: mesh hit", flush=True)
+
+        # 规划仅需要网格；缓存命中后不再创建昂贵的 OCC Shape。
+        if with_shape or (with_mesh and comp.mesh is None):
             print(f"[CAD] {path.name}: read start", flush=True)
             comp.shape = read_cad_shape(path)
             print(f"[CAD] {path.name}: read done", flush=True)
         # 需要网格时，根据 settings 中的误差参数执行三角化。
-        if with_mesh:
+        if with_mesh and comp.mesh is None:
             print(f"[MESH] {path.name}: mesh start", flush=True)
             comp.mesh = triangulate_shape_to_mesh(
                 comp.shape,
@@ -509,6 +518,10 @@ def load_components(settings, with_shape: bool = True, with_mesh: bool = True) -
             # 从网格读取统计值；理论上 comp.mesh 不为空，但这里保留防御性判断。
             tri_count = int(comp.mesh.get("triangle_count", 0)) if comp.mesh else 0
             print(f"[MESH] {path.name}: mesh done, triangles={tri_count}", flush=True)
+            if geometry_cache is not None:
+                geometry_cache.save_mesh(comp.geometry_cache_key, comp.mesh)
+        if not with_shape:
+            comp.shape = None
         # 完成当前组件后加入有效组件列表。
         components.append(comp)
 

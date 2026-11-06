@@ -27,6 +27,7 @@ from .engineering import (COVERS, SADDLES, config_payload, default_hose, with_sp
                           parameter_rows, route_view, refresh_route, hose_entry,
                           edit_route, check_pairs)
 from .models import ModelStore
+from .environment import parts_in, write_manifest, copy_inputs, input_signature, validate_rule
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
@@ -95,6 +96,19 @@ class Workbench:
         if self.config:
             self.config = with_specs(self.config, {p.pipe_id: p.pipe_spec for p in self.config.pipes})
         self.model_dir = Path(model_dir or settings.BASE_STEP_DIR).resolve()
+        self.environment_rules_path = OUTPUT / "environment_parts.json"
+        self.part_rules = {}
+        self.selected_part = None
+        self.environment_dirty = False
+        if self.environment_rules_path.is_file():
+            saved_environment = read_json(self.environment_rules_path)
+            saved_dir = Path(saved_environment["model_dir"]).resolve()
+            if model_dir is None and saved_dir.is_dir():
+                self.model_dir = saved_dir
+            if saved_dir == self.model_dir:
+                self.part_rules = saved_environment.get("part_rules", {})
+                self.selected_part = saved_environment.get("selected_part")
+                self.environment_dirty = bool(saved_environment.get("environment_dirty", bool(self.part_rules)))
         self.models = ModelStore(self.model_dir, OUTPUT / "mesh_cache")
         self.models.start()
         self.routes = []
@@ -112,6 +126,55 @@ class Workbench:
         self.error = None
         self.planning_process = None
 
+    def _part_rule(self, name):
+        """返回一个环境文件的完整规则，供页面和规划进程共用。"""
+        from occ_mesh import component_rule
+        from common_space import component_boundary_mode, component_soft_penalty
+        path = Path(name)
+        role, clearance, solid = component_rule(path, settings)
+        configured = None
+        for key, value in getattr(self, "part_rules", {}).items():
+            if str(key).lower().strip() in {path.name.lower().strip(), path.stem.lower().strip()}:
+                configured = value
+                break
+        if configured:
+            role = str(configured.get("role", role))
+            clearance = float(configured.get("clearance", clearance))
+            solid = bool(configured.get("solid", solid))
+            boundary = str(configured.get("boundary", component_boundary_mode(path, role, settings)))
+            soft_penalty = float(configured.get("soft_penalty", component_soft_penalty(path, settings)))
+        else:
+            boundary = component_boundary_mode(path, role, settings)
+            soft_penalty = component_soft_penalty(path, settings)
+        return {"role": role, "clearance": clearance, "solid": solid,
+                "boundary": boundary, "soft_penalty": soft_penalty}
+
+    def _environment_rules(self):
+        """生成按实际文件名匹配的可序列化规则表。"""
+        items = getattr(self, "models", None)
+        items = items.snapshot().get("items", []) if items is not None else []
+        return {item["name"]: self._part_rule(item["name"]) for item in items}
+
+    def _save_environment_rules(self):
+        path = getattr(self, "environment_rules_path", OUTPUT / "environment_parts.json")
+        write_json(path, {"model_dir": str(self.model_dir),
+            "part_rules": self.part_rules, "selected_part": self.selected_part,
+            "environment_dirty": bool(getattr(self, "environment_dirty", False))})
+
+    def _part_payload(self):
+        models = getattr(self, "models", None)
+        items = models.snapshot().get("items", []) if models is not None else []
+        payload = []
+        for item in items:
+            rule = self._part_rule(item["name"])
+            payload.append({"id": item["id"], "name": item["name"], "label": item.get("label", item["name"]),
+                            "status": item.get("status"), "mesh_version": item.get("mesh_version"),
+                            "role": rule["role"], "clearance": rule["clearance"],
+                            "solid": rule["solid"], "boundary": rule["boundary"],
+                            "soft_penalty": rule["soft_penalty"],
+                            "bounds": item.get("bounds"), "triangles": item.get("triangles")})
+        return payload
+
     def snapshot(self):
         with self.lock:
             pipes = list(self.config.pipes) if self.config else []
@@ -119,6 +182,9 @@ class Workbench:
             return {"token": self.token, "revision": self.revision, "stage": self.stage,
                     "model_name": self.model_dir.name,
                     "point_source": self.point_source,
+                    "environment_parts": self._part_payload(),
+                    "selected_part": getattr(self, "selected_part", None),
+                    "environment_dirty": getattr(self, "environment_dirty", False),
                     "pipes": [{"pipe_id": p.pipe_id, "spec": p.pipe_spec,
                                "start": p.start, "goal": p.goal,
                                "start_dir": p.start_dir, "goal_dir": p.goal_dir,
@@ -208,26 +274,114 @@ class Workbench:
     def do_choose_model(self, args):
         if self.stage != "configure":
             raise ValueError("规划后不能更换环境模型")
-        path = self._choose("选择环境模型", [("环境模型", "*.igs *.iges *.step *.stp *.CATPart *.CATProduct")])
+        path = args.get("path") or self._choose("选择环境模型", [("环境模型", "*.igs *.iges *.step *.stp *.CATPart *.CATProduct")])
         if not path:
             return {"message": "已取消选择"}
-        source = Path(path)
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
+        parts = self._import_environment_source(Path(path), folder)
+        write_manifest(folder, parts)
+        self._adopt_environment(folder, parts, {}, parts[0]["name"])
+        return {"message": f"已导入 {len(parts)} 个环境零件", "reset_models": True}
+
+    @staticmethod
+    def _import_environment_source(source, folder, selected_refs=None):
+        """CATIA 按原生对象导出；中性文件保留原文件坐标。"""
+        source, folder = Path(source).resolve(), Path(folder)
         if source.suffix.lower() in {".catpart", ".catproduct"}:
-            from upload import import_catia_client, export_igs
-            client = import_catia_client()
-            catia = client.Dispatch("CATIA.Application")
-            export_igs(catia, source, folder / (source.stem+".igs"), close_after_export=False)
-        else:
-            shutil.copy2(source, folder / source.name)
-        self.models.close()
-        self.model_dir = folder
-        self.models = ModelStore(folder, OUTPUT / "mesh_cache")
-        self.models.start()
+            from .catia_environment import export_environment_parts
+            return export_environment_parts(source, folder, selected_refs=selected_refs)["parts"]
+        if source.suffix.lower() not in {".igs", ".iges", ".step", ".stp"}:
+            raise ValueError("请选择 IGES、STEP 或 CATIA 环境文件")
+        shutil.copy2(source, folder / source.name)
+        part = next(p for p in parts_in(folder) if p["name"] == source.name)
+        part["source"] = str(source)
+        return [part]
+
+    def _invalidate_environment_result(self):
+        # 旧结果已经在返回第一步时保存，不能继续用旧空间编辑新环境。
         self.routes = []
         self.space_path, self.models_by_pipe = None, {}
-        return {"message": f"已导入 {source.name}", "reset_models": True}
+        self.environment_dirty = True
+
+    def _adopt_environment(self, folder, parts, rules, selected_name):
+        if not parts:
+            raise ValueError("未找到可用于环境的实体或曲面")
+        new_models = ModelStore(folder, OUTPUT / "mesh_cache")
+        # 首次改变默认 base 时也保留旧目录。每次更新都写新目录，不覆盖
+        # 用户原始输入及已保存工程引用的版本。
+        self.models.close()
+        self.model_dir = folder
+        self.models = new_models
+        self.part_rules = rules
+        self.selected_part = selected_name
+        self._invalidate_environment_result()
+        self._save_environment_rules()
+        self.models.start()
+
+    def do_add_part(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再添加环境零件")
+        path = args.get("path") or self._choose("添加环境零件", [("环境零件", "*.igs *.iges *.CATPart")])
+        if not path:
+            return {"message": "已取消添加"}
+        incoming = OUTPUT / "imports" / (stamp()+"_incoming")
+        incoming.mkdir(parents=True)
+        added = self._import_environment_source(Path(path), incoming)
+        original = parts_in(self.model_dir)
+        if ({p["name"].lower() for p in original} & {p["name"].lower() for p in added}
+                or {p["id"] for p in original} & {p["id"] for p in added}):
+            raise ValueError("同名环境零件已存在，请使用“更新零件”替换")
+        folder = OUTPUT / "imports" / stamp()
+        kept = copy_inputs(self.model_dir, folder)
+        for part in added:
+            shutil.copy2(incoming / part["name"], folder / part["name"])
+        write_manifest(folder, kept+added)
+        self._adopt_environment(folder, kept+added, dict(self.part_rules), added[0]["name"])
+        return {"message": f"已添加 {len(added)} 个零件；未变化零件继续复用缓存"}
+
+    def do_update_part(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再更新环境零件")
+        name = str(args.get("name", "")).strip()
+        part = next((p for p in parts_in(self.model_dir) if p["name"] == name), None)
+        if part is None:
+            raise ValueError("请选择要更新的环境零件")
+        path = args.get("path") or self._choose("更新环境零件", [("环境零件", "*.igs *.iges *.CATPart")])
+        if not path:
+            return {"message": "已取消更新"}
+        incoming = OUTPUT / "imports" / (stamp()+"_incoming")
+        incoming.mkdir(parents=True)
+        refs = [part["source_ref"]] if part.get("source_ref") and Path(path).suffix.lower()==".catpart" else None
+        replacements = self._import_environment_source(Path(path), incoming, selected_refs=refs)
+        if len(replacements) != 1:
+            raise ValueError("当前更新必须对应一个零件，请选择该件 IGES 或含原对象的 CATPart")
+        replacement = replacements[0]
+        folder = OUTPUT / "imports" / stamp()
+        kept = copy_inputs(self.model_dir, folder, exclude=[name])
+        shutil.copy2(incoming / replacement["name"], folder / name)
+        updated_part = {**replacement, "id": part["id"], "name": name, "label": part["label"]}
+        # 原生来源引用沿用原件；下次仍可以只导出这一件。
+        if part.get("source_ref") and not updated_part.get("source_ref"):
+            updated_part["source_ref"] = part["source_ref"]
+        write_manifest(folder, kept+[updated_part])
+        self._adopt_environment(folder, kept+[updated_part], dict(self.part_rules), name)
+        return {"message": f"已更新 {part['label']}；其他零件继续复用缓存"}
+
+    def do_update_part_rule(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再设置环境零件约束")
+        name = str(args.get("name", "")).strip()
+        if not name or not any(item["name"] == name for item in self.models.snapshot().get("items", [])):
+            raise ValueError("请选择要设置约束的环境零件")
+        rule = validate_rule(args.get("rule"))
+        if rule == self._part_rule(name):
+            return {"message": "零件约束没有变化"}
+        self.part_rules[name] = rule
+        self.selected_part = name
+        self._invalidate_environment_result()
+        self._save_environment_rules()
+        return {"message": f"已保存 {name} 的环境约束；请重新生成规划"}
 
     @staticmethod
     def _choose(title, types):
@@ -256,6 +410,8 @@ class Workbench:
                 raise ValueError("请先读取对应管路点，或打开工作台保存的完整工程")
             config, model_dir = self.config, self.model_dir
         raw = data.get("routes", [])
+        if data.get("environment_signature") is not None and data["environment_signature"] != input_signature(model_dir):
+            raise ValueError("该工程的环境文件已被外部替换，请重新导入并规划，不能沿用旧校核结果")
         if {r.get("pipe_id") for r in raw} != {p.pipe_id for p in config.pipes}:
             raise ValueError("工程路线与已识别的管路编号不一致")
         if any(not r.get("segments") or r.get("diagnostic_only") for r in raw):
@@ -276,6 +432,10 @@ class Workbench:
             self.models.start()
         self.config, self.routes, self.stage = config, updated, "edit"
         self.point_source = data.get("point_source", "已保存工程（未记录点来源）")
+        self.part_rules = data.get("part_rules", {})
+        self.selected_part = data.get("selected_part")
+        self.environment_dirty = False
+        self._save_environment_rules()
         self.space_path, self.models_by_pipe = space_path, models_by_pipe
         self.saved = str(Path(path).resolve().parent)
         self.result_project = str(Path(path).resolve())
@@ -322,15 +482,17 @@ class Workbench:
         if mesh["status"] != "done" or not mesh["items"] or any(i["status"] != "ready" for i in mesh["items"]):
             raise ValueError("环境模型尚未完整读取，请等待模型加载完成")
         config = with_specs(self.config, args["specs"], args.get("parameters"))
+        effective_part_rules = self._environment_rules()
         reuse_space_json = None
-        if self.space_path:
+        if self.space_path and not self.environment_dirty:
             candidate_space = Path(self.space_path)
             cache_manifest = candidate_space.with_name("planning_space.cache.json")
             if candidate_space.is_file() and cache_manifest.is_file():
                 from multi_pipeline import planning_space_cache_key
                 try:
                     cache_record = read_json(cache_manifest)
-                    expected_key = planning_space_cache_key(self.model_dir, config.pipes)
+                    expected_key = planning_space_cache_key(self.model_dir, config.pipes,
+                                                            component_rules=effective_part_rules)
                     if cache_record.get("cache_key") == expected_key:
                         reuse_space_json = candidate_space
                 except (OSError, ValueError, KeyError):
@@ -340,12 +502,15 @@ class Workbench:
         run_id = "ui_"+stamp()
         task_dir = OUTPUT / "jobs" / run_id
         write_json(task_dir / "config.json", config_payload(config))
+        part_rules_path = task_dir / "part_rules.json"
+        write_json(part_rules_path, effective_part_rules)
         run_dir = OUTPUT / "runs" / run_id
         log_path = task_dir / "planning.log"
         with log_path.open("w", encoding="utf-8") as log:
             command = [sys.executable, "-m", "pipe_ui.plan_worker",
                 "--config", str(task_dir / "config.json"), "--model-dir", str(self.model_dir),
-                "--output-root", str(OUTPUT / "runs"), "--run-id", run_id]
+                "--output-root", str(OUTPUT / "runs"), "--run-id", run_id,
+                "--part-rules", str(part_rules_path)]
             if reuse_space_json is not None:
                 command.extend(["--reuse-space-json", str(reuse_space_json)])
             self.planning_process = subprocess.Popen(command,
@@ -373,6 +538,8 @@ class Workbench:
         check_pairs(updated, config)
         self.config, self.routes, self.stage = config, updated, "edit"
         self.space_path, self.models_by_pipe = space_path, models_by_pipe
+        self.environment_dirty = False
+        self._save_environment_rules()
         with self.lock:
             self.job["progress"] = {"message": "正在校核并保存最终路线", "completed": len(updated), "total": len(config.pipes)}
         self.save_project(OUTPUT / "sessions" / run_id)
@@ -393,6 +560,8 @@ class Workbench:
                                     "total": manifest["pipe_count"]}
 
     def do_edit(self, args):
+        if getattr(self, "environment_dirty", False):
+            raise ValueError("环境已变更，请重新生成规划后微调")
         if self.stage != "edit":
             raise ValueError("请先生成工程路线")
         pipe_id = args["pipe_id"]
@@ -411,6 +580,9 @@ class Workbench:
         folder = Path(folder)
         project = {"config": config_payload(self.config), "model_dir": str(self.model_dir),
                    "point_source": self.point_source,
+                   "part_rules": self._environment_rules() if hasattr(self, "models") else {},
+                   "environment_signature": input_signature(self.model_dir),
+                   "selected_part": getattr(self, "selected_part", None),
                    "space_path": self.space_path, "routes": self.routes,
                    "export_policy": "constraint_warnings_allowed"}
         write_json(folder / "ui_project.json", project)
@@ -420,6 +592,8 @@ class Workbench:
         return folder
 
     def do_export(self, args):
+        if getattr(self, "environment_dirty", False):
+            raise ValueError("环境零件或约束已变更，请重新生成规划")
         if not self.routes or any(not r.get("exportable") for r in self.routes):
             raise ValueError("存在缺少有效工程曲线的管路，不能生成 CATPart")
         from main4 import create_catia_part, safe_name
@@ -470,7 +644,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/job":
                 return self.json(app.job)
             if path == "/api/models":
-                return self.json(app.models.snapshot())
+                payload = app.models.snapshot()
+                for item in payload["items"]:
+                    item.update(app._part_rule(item["name"]))
+                return self.json(payload)
             if path.startswith("/api/model/"):
                 file = app.models.mesh_path(path.rsplit("/", 1)[-1])
             else:
@@ -501,7 +678,9 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求大小无效")
             args = json.loads(self.rfile.read(size))
             action = urlparse(self.path).path.removeprefix("/api/")
-            if action not in {"catia_sources", "import_catia", "choose_model", "open_project", "configure", "resume_result", "plan", "edit", "export", "show_folder"}:
+            if action not in {"catia_sources", "import_catia", "choose_model", "add_part", "update_part",
+                              "update_part_rule", "open_project", "configure", "resume_result", "plan",
+                              "edit", "export", "show_folder"}:
                 return self.json({"error": "未知操作"}, 404)
             self.json(app.submit(action, args), 202)
         except (ValueError, KeyError) as exc:

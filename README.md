@@ -4,7 +4,7 @@ This project generates candidate exhaust pipe routes inside an automotive chassi
 
 ## 空调管路建模工作台
 
-双击 `启动管路工作台.cmd`，在浏览器中完成模型与端点读取、规格选择、自动规划、
+双击 `启动管路工作台.cmd`，在浏览器中完成模型与端点读取、规格选择、环境零件约束、自动规划、
 管路与胶管拖动微调，以及 CATPart 导出。使用方法和验证边界见 [工作台说明](pipe_ui/README.md)。
 
 The workflow has these stages:
@@ -41,7 +41,8 @@ The workflow has these stages:
 - `JIAOGUAN_HISTORY.md`: 胶管、双夹具和失败原因的合并迭代记录。
 - `doc/项目清理记录.md`: 2026-10-14 与 2026-10-28 的运行产物保留/删除记录。
 - `doc/项目技术说明.md`: 源码、参数、调用链和历史多管路架构说明。
-- `doc/版本与变更记录.md`: `constraint-update` 与 `feat/JIAOGUAN` 的版本说明。
+- `doc/版本与变更记录.md`: `constraint-update`、`feat/JIAOGUAN` 与 `v2.0` 的中文版本说明。
+- `doc/v2.0_环境零件约束与插拔式更新计划.md`: v2.0 的需求边界、缓存策略和验证记录。
 - `PROJECT_STATUS_20261105.md`: 近期工作总结、当前入口说明和本地数据边界。
 
 ## 本地文件维护规则

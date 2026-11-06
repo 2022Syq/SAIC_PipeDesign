@@ -1,15 +1,18 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const canvas=$("scene"), ctx=canvas.getContext("2d");
-let state={revision:0,routes:[],pipes:[]}, selected=0, inspected=0, picked=null, preview=null, gesture=null;
+let state={revision:0,routes:[],pipes:[],environment_parts:[]}, selected=0, inspected=0, selectedPart=null, picked=null, preview=null, gesture=null;
 let cameraBasis=presetBasis("iso"),center=[0,0,0],scale=1,pan=[0,0],width=1,height=1,frame=0;
 let editMode=true, busy=false, activeAction=null, mode="route", pending=null, sourceChoices=[],modelView=null;
 let modelReady=false, modelFit=false, previewComponents=null;
-const loadedModels=new Set();
+const loadedModels=new Map();
+// Drafts belong to stable part IDs, so polling and selecting another part keep edits.
+const partDrafts=new Map();
+let modelRequest=null;
 let serverSpecs={}, serverParameters={}, currentJob=null;
 let layoutStage=null;
 const warningDisclosure=new Map();
-function hasUnsavedInput(){return !!pending||specsChanged();}
+function hasUnsavedInput(){return !!pending||specsChanged()||partDrafts.size>0;}
 function guardUnload(event){if(hasUnsavedInput()){event.preventDefault();event.returnValue="";}}
 function resetPanelScroll(){for(const id of ["sidebarContext","inspector"])$(id).scrollTop=0;}
 function adoptState(next){state=next;serverSpecs=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec]));serverParameters=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,JSON.stringify(p.engineering_parameters||{})]));state.pipes.forEach(p=>p.edits={...(p.engineering_parameters||{})});}
@@ -42,6 +45,9 @@ async function request(path,body) {
 }
 async function job(action,args={},message="正在处理…") {
   if(busy)return;
+  const replacesEnvironment=["choose_model","open_project","resume_result"].includes(action);
+  if(partDrafts.size&&replacesEnvironment&&!window.confirm("有环境零件约束尚未保存。继续会放弃这些修改，是否继续？"))return;
+  if(action==="plan"&&partDrafts.size){setStatus("请先保存或撤销环境零件约束，再生成规划。","error");return;}
   if(specsChanged()&&["resume_result","open_project"].includes(action)&&
       !window.confirm("规格修改尚未用于规划。继续会放弃这些规格选择，是否继续？"))return;
   busy=true;activeAction=action;currentJob={started_at:Date.now()/1000};renderControls();setStatus(message,"busy");
@@ -52,14 +58,22 @@ async function job(action,args={},message="正在处理…") {
     while(true){await new Promise(resolve=>setTimeout(resolve,700));result=await request("/api/job");updateProgress(result);if(result.status!=="running")break;}
     if(result.status==="error")throw Error(result.message);
     const oldStage=state.stage,selections=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec])),parameterEdits=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,{...(p.edits||{})}]));
+    if(action==="update_part_rule"){
+      const part=state.environment_parts.find(item=>item.name===args.name);
+      if(part)partDrafts.delete(String(part.id));
+    }
+    if(replacesEnvironment&&(Object.prototype.hasOwnProperty.call(result.result||{},"reset_models")||action==="resume_result")){partDrafts.clear();selectedPart=null;}
     adoptState(await request("/api/state"));
+    if(["add_part","update_part"].includes(action)&&state.selected_part){selectedPart=String(state.environment_parts.find(part=>part.name===state.selected_part||part.id===state.selected_part)?.id||selectedPart||"");}
     if(["open_project","plan"].includes(action))warningDisclosure.clear();
     if(!["plan","open_project"].includes(action)&&state.stage==="configure")
       for(const pipe of state.pipes)if(selections[pipe.pipe_id]){pipe.spec=selections[pipe.pipe_id];pipe.parameters=pipe.spec_parameters[pipe.spec];pipe.edits=parameterEdits[pipe.pipe_id]||{};}
     selected=Math.max(0,Math.min(selected,state.routes.length-1));inspected=Math.min(inspected,Math.max(0,state.pipes.length-1));
     if(["edit","open_project","plan","configure","resume_result"].includes(action)){pending=null;preview=null;picked=null;previewComponents=null;$("pickInfo").hidden=true;}
-    if(result.result?.reset_models){for(const mesh of modelView.models.values())modelView.dispose(mesh);modelView.models.clear();loadedModels.clear();modelFit=false;modelReady=false;}
+    // Keep unchanged GPU meshes and the camera while the changed part is loading.
+    if(result.result?.reset_models){modelReady=false;if(replacesEnvironment)modelFit=false;}
     renderAll();
+    await refreshModels();
     if(oldStage!==state.stage){fitView();resetPanelScroll();}
     setStatus(result.result?.message||"操作完成");
     return result.result;
@@ -69,13 +83,13 @@ async function job(action,args={},message="正在处理…") {
 function renderControls(){
   const editing=state.stage==="edit",planning=busy&&activeAction==="plan";
   $("sidebar").classList.toggle("editing-workspace",editing);
-  if(layoutStage!==state.stage){$("projectDetails").open=!editing;layoutStage=state.stage;}
+  if(layoutStage!==state.stage){$("projectDetails").open=!editing;$("partRuleEditor").open=!editing;layoutStage=state.stage;}
   window.removeEventListener("beforeunload",guardUnload);
   if(hasUnsavedInput())window.addEventListener("beforeunload",guardUnload);
   $("routeMode").setAttribute("aria-pressed",String(mode==="route"));
   $("hoseMode").setAttribute("aria-pressed",String(mode==="hose"));
   $("inputPanel").hidden=editing||planning;
-  $("projectState").textContent=planning?"规划中":editing?"已有结果":specsChanged()?"规格待规划":modelReady&&state.pipes.length?"输入就绪":"待完善输入";
+  $("projectState").textContent=planning?"规划中":editing?"已有结果":state.environment_dirty?"环境待规划":specsChanged()?"规格待规划":modelReady&&state.pipes.length?"输入就绪":"待完善输入";
   $("pointSource").textContent=state.point_source||"未记录来源";
   $("pointSource").title=$("pointSource").textContent;
   $("resultState").hidden=!state.has_result;
@@ -91,10 +105,11 @@ function renderControls(){
   $("resultStep").classList.toggle("return-step",!editing&&!!state.has_result);
   $("plan").hidden=editing;$("exportCatia").hidden=!editing;
   $("plan").textContent=planning?"正在规划…":state.has_result?"重新生成规划":"生成规划";
-  $("plan").disabled=busy||!modelReady||!state.pipes.length;
-  $("exportCatia").disabled=busy||!!pending||!state.routes.length||state.routes.some(r=>!r.exportable);
+  $("plan").disabled=busy||!modelReady||!state.pipes.length||partDrafts.size>0;
+  $("exportCatia").disabled=busy||!!pending||state.environment_dirty||!state.routes.length||state.routes.some(r=>!r.exportable);
   for(const id of ["chooseModel","readCatia","openProject","routeMode","hoseMode","hangerDemo"])
     $(id).disabled=busy||!!pending;
+  renderPartControls();
   const target=state.routes[selected]?.pipe_id;
   $("editTarget").textContent=target?`编辑对象：${target}`:"请点击选择编辑管路";
   $("applyEdit").textContent=target?`应用到 ${target}`:"应用微调";
@@ -105,6 +120,7 @@ function renderControls(){
   document.querySelectorAll(".pipe-card select").forEach(node=>node.disabled=busy);
   $("showFolder").hidden=!state.saved;$("showFolder").disabled=busy;
   $("pendingInfo").hidden=!pending;
+  $("modelSelection").hidden=!currentPart()||!$("pickInfo").hidden;
   $("modeLabel").textContent=planning?"路径规划":editing?"画面微调":"规格设置";
   $("sceneTitle").textContent=planning?"正在规划路径":editing?"最终工程路线":"模型与端点";
   $("sceneSubtitle").textContent=planning?"完成后自动进入微调与导出":editing?"悬停查看参数 · 拖动调整局部":"设置每根管的规格，然后生成规划";
@@ -114,6 +130,70 @@ function renderControls(){
     const active=i===(planning?1:editing?2:0);li.classList.toggle("active",active);
     if(active)li.setAttribute("aria-current","step");else li.removeAttribute("aria-current");
   });
+}
+function currentPart(){return (state.environment_parts||[]).find(part=>String(part.id)===selectedPart);}
+function partMode(part){return part.role==="ignore"?"ignore":part.role==="obstacle"&&part.boundary==="hard"?"hard":"readonly";}
+function partValues(part){return {mode:partMode(part),clearance:String(part.clearance??0),solid:!!part.solid};}
+function selectPart(id){selectedPart=id?String(id):null;renderPartPanel();renderControls();schedule();}
+function capturePartDraft(){
+  const part=currentPart();if(!part||state.stage!=="configure"||partMode(part)==="readonly")return;
+  const draft={mode:$("partRuleMode").value,clearance:$("partRuleClearance").value,solid:$("partRuleSolid").checked};
+  const saved=partValues(part);
+  if(draft.mode===saved.mode&&draft.clearance!==""&&Number(draft.clearance)===Number(saved.clearance)&&draft.solid===saved.solid)partDrafts.delete(selectedPart);
+  else partDrafts.set(selectedPart,draft);
+  renderPartControls();renderControls();
+}
+function renderPartControls(){
+  const part=currentPart(),draft=partDrafts.get(selectedPart),editing=state.stage==="edit";
+  const mode=draft?.mode|| (part?partMode(part):"readonly");
+  const locked=busy||!!pending||editing||!part||part.status!=="ready"||partMode(part)==="readonly";
+  $("partSelect").disabled=busy||!!pending||!(state.environment_parts||[]).length;
+  $("partActions").hidden=editing;
+  $("addPart").disabled=busy||!!pending;
+  $("updatePart").disabled=busy||!!pending||!part||part.status!=="ready";
+  $("partRuleMode").disabled=locked;
+  $("partRuleClearance").disabled=locked||mode!=="hard";
+  $("partRuleSolid").disabled=locked||mode!=="hard";
+  $("partRuleActions").hidden=editing||!part||partMode(part)==="readonly";
+  $("applyPartRule").disabled=locked||!draft;
+  $("discardPartRule").disabled=locked||!draft;
+  $("partState").textContent=!part?"未选择":draft?"未保存":editing?"结果约束":state.environment_dirty?"待规划":"已保存";
+  $("partState").classList.toggle("changed",!!draft||!!state.environment_dirty);
+  $("partRuleNotice").textContent=editing?"当前显示这次规划使用的约束。返回“模型与规格”后可修改。":!part?"":partMode(part)==="readonly"?"此零件使用既有的地面或其他特殊规则，当前只读。":draft?"修改尚未保存；切换零件会保留草稿。":mode==="ignore"?"此零件只用于显示，不参与管路避让。":"保存后需要重新生成规划，才能应用新约束。";
+  $("partDraftSummary").hidden=!partDrafts.size;
+  $("partDraftSummary").textContent=`有 ${partDrafts.size} 个零件的约束未保存，请逐个保存或撤销后再规划。`;
+}
+function renderPartPanel(){
+  const parts=state.environment_parts||[],select=$("partSelect");
+  $("partCount").textContent=parts.length;
+  if(!parts.some(part=>String(part.id)===selectedPart)){
+    const restored=parts.find(part=>part.name===state.selected_part||String(part.id)===String(state.selected_part));
+    selectedPart=String(restored?.id??parts[0]?.id??"")||null;
+  }
+  const options=parts.map(part=>[String(part.id),part.label||part.name]);
+  if(select.dataset.options!==JSON.stringify(options)){
+    select.replaceChildren();
+    if(!parts.length){const option=element("option","尚未读取环境零件");option.value="";select.append(option);}
+    for(const [id,label] of options){const option=element("option",label);option.value=id;select.append(option);}
+    select.dataset.options=JSON.stringify(options);
+  }
+  select.value=selectedPart||"";
+  const part=currentPart();$("partRuleEditor").hidden=!part;
+  const statusNames={pending:"等待读取",loading:"正在读取",ready:"已加载",error:"读取失败"};
+  $("partHint").textContent=part?`${statusNames[part.status]||"等待读取"} · 选中零件在右侧以青绿色高亮${part.error?`；${part.error}`:""}`:"添加环境零件后，可分别设置净空与避让方式。";
+  if(part){
+    const values=partDrafts.get(selectedPart)||partValues(part);
+    const readonlyOption=$("partRuleMode").querySelector('[value="readonly"]');
+    if(values.mode==="readonly"&&!readonlyOption){const option=element("option",part.role==="ground"?"地面基准（只读）":"既有特殊约束（只读）");option.value="readonly";$("partRuleMode").append(option);}
+    if(values.mode!=="readonly"&&readonlyOption)readonlyOption.remove();
+    $("partRuleMode").value=values.mode;
+    if($("partRuleClearance").value!==values.clearance)$("partRuleClearance").value=values.clearance;
+    $("partRuleSolid").checked=values.solid;
+  }
+  for(const model of modelView?.models.values()||[]){const current=parts.find(item=>String(item.id)===String(model.id));model.selected=String(model.id)===selectedPart;if(current)model.role=current.role;}
+  $("modelSelection").hidden=!part;
+  $("modelSelection").textContent=part?`已选零件：${part.label||part.name}`:"";
+  renderPartControls();schedule();
 }
 function renderList(){
   $("pipeList").replaceChildren();$("pipeCount").textContent=state.pipes.length;
@@ -202,7 +282,7 @@ function renderParameters(){
   }
 }
 function renderAll(){
-  renderList();inspect(inspected);renderControls();
+  renderList();inspect(inspected);renderPartPanel();renderControls();
   $("saddles").replaceChildren();for(const row of state.saddles||[]){const tr=element("tr");row.forEach(value=>tr.append(element("td",String(value))));$("saddles").append(tr);}
   schedule();
 }
@@ -310,7 +390,7 @@ canvas.addEventListener("pointermove",event=>{
 });
 canvas.addEventListener("pointerup",event=>{
   if(!gesture||gesture.pointer!==event.pointerId)return;
-  const last=gesture;gesture=null;canvas.releasePointerCapture(event.pointerId);
+  const [x,y]=position(event),last=gesture;gesture=null;canvas.releasePointerCapture(event.pointerId);
   if(last.kind==="edit"&&last.moved&&norm(last.delta)>.05){pending={kind:"route",station:picked.station,delta:last.delta,influence:Number($("influence").value)};}
   else if(last.kind==="hose"&&last.moved&&last.hose){pending=last.hose;}
   else if(!last.moved&&!pending&&state.stage==="edit"){
@@ -340,6 +420,19 @@ $("resultStep").onclick=()=>{
   else resetPanelScroll();
 };
 $("chooseModel").onclick=()=>job("choose_model",{},"请选择环境模型…");
+$("addPart").onclick=()=>job("add_part",{},"请选择要添加的环境零件…");
+$("updatePart").onclick=()=>{const part=currentPart();if(!part){setStatus("请先选择要更新的环境零件","error");return;}job("update_part",{name:part.name},"请选择替换当前零件的模型…");};
+$("partSelect").onchange=event=>selectPart(event.target.value);
+for(const id of ["partRuleMode","partRuleClearance","partRuleSolid"])$(id).addEventListener("input",capturePartDraft);
+$("discardPartRule").onclick=()=>{partDrafts.delete(selectedPart);renderPartPanel();renderControls();};
+$("applyPartRule").onclick=()=>{
+  const part=currentPart();if(!part)return;
+  const ignore=$("partRuleMode").value==="ignore",input=$("partRuleClearance");
+  if(!ignore&&!input.reportValidity())return;
+  const clearance=ignore?Number(part.clearance??0):Number(input.value);
+  if(!Number.isFinite(clearance)||clearance<0){setStatus("净空必须是非负数字，请填写后再保存。","error");return;}
+  job("update_part_rule",{name:part.name,rule:{role:ignore?"ignore":"obstacle",boundary:ignore?"none":"hard",clearance,solid:$("partRuleSolid").checked}},"正在保存环境零件约束…");
+};
 $("readCatia").onclick=async()=>{const result=await job("catia_sources",{},"正在识别 CATIA 管路点组…");if(!result?.sources)return;sourceChoices=result.sources;$("sourceList").replaceChildren();
   sourceChoices.forEach((source,i)=>{const label=element("label"),check=element("input");check.type="checkbox";check.value=i;check.checked=i===0;label.append(check,document.createTextNode(" "+source.document+" / "+source.body),element("small",source.pipe_ids.join("、")));$("sourceList").append(label);});$("sourceDialog").showModal();};
 $("sourceConfirm").onclick=()=>{const sources=[...$("sourceList").querySelectorAll("input:checked")].map(input=>sourceChoices[Number(input.value)]);$("sourceDialog").close();job("import_catia",{sources},"正在读取管路起终点与固定约束…");};
@@ -350,26 +443,46 @@ for(const name of ["route","hose"]){$(name+"Mode").onclick=()=>{mode=name;picked
 $("influence").oninput=()=>$("influenceValue").textContent=$("influence").value+" mm";
 $("fit").onclick=fitView;for(const view of ["iso","xy","xz","yz"])$(view).onclick=()=>{setView(view);fitView();};
 
-async function loadModels(){
+async function refreshModels(){
+  if(modelRequest)return modelRequest;
+  modelRequest=updateModels();
+  try{await modelRequest;}finally{modelRequest=null;}
+}
+async function updateModels(){
   if(!modelView){$("modelStatus").textContent="三维显示不可用：请检查浏览器硬件加速后刷新。";return;}
   try{
     const data=await request("/api/models");
-    $("modelName").textContent=data.items.length?data.items.map(item=>item.name).join("、"):"尚未选择模型";
+    if(data.status==="idle")return;
+    state.environment_parts=data.items;
+    const currentIds=new Set(data.items.map(item=>String(item.id)));
+    for(const [id,mesh] of modelView.models){
+      if(currentIds.has(String(id)))continue;
+      modelView.dispose(mesh);modelView.models.delete(id);loadedModels.delete(String(id));partDrafts.delete(String(id));
+    }
+    for(const id of partDrafts.keys())if(!currentIds.has(id))partDrafts.delete(id);
+    renderPartPanel();
+    $("modelName").textContent=data.items.length?data.items.map(item=>item.label||item.name).join("、"):"尚未选择模型";
     $("modelName").title=data.base_dir;
     $("modelSummary").textContent=$("modelName").textContent;
     $("modelSummary").title=$("modelName").textContent;
     for(const item of data.items){
-      if(item.status!=="ready"||loadedModels.has(item.id))continue;
-      const response=await fetch(item.url);if(!response.ok)throw Error("环境网格读取失败");
-      const binary=await response.arrayBuffer();modelView.addModel(item,binary);modelView.models.get(item.id).opacity=.18;loadedModels.add(item.id);
+      const id=String(item.id);
+      if(item.status!=="ready"||(loadedModels.get(id)===item.mesh_version&&modelView.models.has(id)))continue;
+      const response=await fetch(item.url,{cache:"no-store"});if(!response.ok)throw Error(`环境零件“${item.label||item.name}”的网格读取失败，请重试。`);
+      const binary=await response.arrayBuffer();modelView.addModel({...item,id},binary);
+      const mesh=modelView.models.get(id);mesh.opacity=.18;mesh.selected=id===selectedPart;
+      loadedModels.set(id,item.mesh_version);
     }
     modelReady=data.status==="done"&&data.items.length>0&&data.items.every(i=>i.status==="ready");
     const errors=data.items.filter(i=>i.status==="error");
-    $("modelStatus").textContent=errors.length?errors.map(i=>i.error).join("；"):modelReady?"":`正在读取环境模型${data.current?" · "+data.current:""}…`;
+    $("modelStatus").textContent=errors.length?errors.map(i=>`${i.label||i.name}：${i.error||"读取失败，请更新零件后重试"}`).join("；"):modelReady?"":!data.items.length?"请添加环境零件":`正在读取环境模型${data.current?" · "+data.current:""}…`;
     if(data.status==="error")$("modelStatus").textContent=data.current;
     if(modelReady&&!modelFit){modelFit=true;fitView();}
     renderControls();schedule();
-  }catch(error){$("modelStatus").textContent=error.message;}
+  }catch(error){modelReady=false;$("modelStatus").textContent=error.message;renderControls();}
+}
+async function loadModels(){
+  await refreshModels();
   setTimeout(loadModels,1800);
 }
 async function init(){try{

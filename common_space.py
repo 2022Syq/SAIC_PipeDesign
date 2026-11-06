@@ -23,6 +23,8 @@ import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
+from environment_cache import GeometryCache, worker_mesh
+
 # occ_mesh 负责 CAD 文件、网格和部件规则；occ_section 负责网格截面求交。
 from occ_mesh import component_rule, infer_ground_z, load_components, read_cad_shape, scan_step_files, triangulate_shape_to_mesh
 from occ_section import section_mesh_to_xz_lines, section_mesh_to_yz_lines
@@ -432,20 +434,25 @@ def compute_axis_section(
     # 两类边界分开保存：后面只用 hard 计算 free_regions。
     hard_obstacle_section_lines = []
     soft_obstacle_section_lines = []
+    cache_stats = {"section_hits": 0, "section_misses": 0}
 
     for comp in obstacle_components:
         try:
-            # mesh 是主进程预先生成并传入的三角网格，避免子进程重复读取 CAD。
-            mesh = comp.get("mesh")
-            if mesh is None:
-                print(f"[WARN] section skip {axis}={float(value):.1f}, {comp['name']}: mesh is None")
+            if comp.get("boundary") == "none":
                 continue
-
-            # 根据固定轴选择对应的二维截面函数。
-            if axis == "x":
-                lines = section_mesh_to_yz_lines(mesh, float(value))
+            cache = GeometryCache(comp["cache_root"]) if comp.get("cache_root") else None
+            lines = cache.load_section(comp["mesh_cache_key"], axis, value) if cache else None
+            if lines is not None:
+                cache_stats["section_hits"] += 1
             else:
-                lines = section_mesh_to_xz_lines(mesh, float(value))
+                # 缓存中只保存原始截线；净空、半径和实体规则始终在下面重新应用。
+                mesh = worker_mesh(comp["cache_root"], comp["mesh_cache_key"]) if cache else comp.get("mesh")
+                if mesh is None:
+                    raise RuntimeError("component mesh is missing")
+                lines = section_mesh_to_yz_lines(mesh, float(value)) if axis == "x" else section_mesh_to_xz_lines(mesh, float(value))
+                if cache:
+                    cache.save_section(comp["mesh_cache_key"], axis, value, lines)
+                    cache_stats["section_misses"] += 1
             # 当前截面没有穿过组件时，跳过该组件。
             if not lines:
                 continue
@@ -469,8 +476,8 @@ def compute_axis_section(
                 hard_obstacle_section_lines.append(record)
 
         except Exception as exc:
-            # 单个组件/截面的失败只报警并继续，便于得到尽可能完整的 checkpoint。
-            print(f"[WARN] section failed {axis}={float(value):.1f}, {comp['name']}: {type(exc).__name__}: {exc}")
+            # 缺失障碍会错误放宽可通行区域，必须停止，不能生成可用的规划空间。
+            raise RuntimeError(f"section failed {axis}={float(value):.1f}, {comp['name']}: {type(exc).__name__}: {exc}") from exc
 
     # 用 lateral_range × z_range 建立没有障碍物时的完整搜索矩形。
     rect = box(float(lateral_range[0]), float(z_range[0]), float(lateral_range[1]), float(z_range[1]))
@@ -505,6 +512,7 @@ def compute_axis_section(
         "soft_obstacle_section_lines": soft_obstacle_section_lines,
         "all_obstacle_section_lines": hard_obstacle_section_lines + soft_obstacle_section_lines,
         "solid_debug": solid_debug,
+        "geometry_cache": cache_stats,
     }
     # 旧调用方可能直接读取 sec["x"] 或 sec["y"]，因此动态补上轴坐标。
     result[axis] = float(value)
@@ -595,6 +603,12 @@ def serialize_space(
             "soft_obstacle_count": int(soft_count),
             # 分母至少为 1，避免没有截面或异常范围时出现除零。
             "free_area_ratio": float(total_area / max(design_area * max(len(sections), 1), 1.0)),
+            "environment_cache": {
+                "mesh_hits": sum(c.mesh_cache_hit for c in components),
+                "mesh_misses": sum(not c.mesh_cache_hit for c in components),
+                "section_hits": sum(sec.get("geometry_cache", {}).get("section_hits", 0) for sec in sections + y_sections),
+                "section_misses": sum(sec.get("geometry_cache", {}).get("section_misses", 0) for sec in sections + y_sections),
+            },
         },
         # ranges 是连续搜索范围；axes 是真正参与计算的离散采样坐标。
         "ranges": ranges,
@@ -658,8 +672,10 @@ def compute_planning_space(settings) -> dict:
     t0 = time.time()
     print("\n=== Main1 Debug: Soft/Hard Planning Space ===")
     print("[LOAD] Start loading CAD components...")
-    # 一次性加载组件、原始 shape 和三角网格；ignored 单独保留用于审计。
-    components, ignored = load_components(settings, with_shape=True, with_mesh=True)
+    # 缓存放在稳定的输出目录，不写 CAD 源目录，也不随每次 run 目录变动。
+    cache_root = Path(getattr(settings, "ENVIRONMENT_CACHE_DIR", Path(__file__).resolve().parent / "outputs" / "environment_cache"))
+    geometry_cache = GeometryCache(cache_root)
+    components, ignored = load_components(settings, with_shape=False, with_mesh=True, geometry_cache=geometry_cache)
     # 只有 obstacle 会裁剪自由空间；ground 只用于推断 Z 基准。
     obstacles = [c for c in components if c.role == "obstacle"]
     grounds = [c for c in components if c.role == "ground"]
@@ -704,8 +720,9 @@ def compute_planning_space(settings) -> dict:
             "boundary": boundary,
             "solid": bool(c.solid),
             "soft_penalty": component_soft_penalty(Path(c.file), settings),
-            # 关键：把已经生成好的 mesh 传给子进程，worker 不再读取 CAD 文件。
-            "mesh": c.mesh,
+            # 传轻量引用，避免每张截面反复序列化整车网格；命中截线时无需读网格。
+            "cache_root": str(cache_root),
+            "mesh_cache_key": c.geometry_cache_key,
         })
 
     # 只传递可序列化的数值配置给 worker，避免 settings 模块对象跨进程问题。
@@ -817,6 +834,9 @@ def compute_planning_space(settings) -> dict:
         sections, components, ignored, settings, ranges, axes, ground_z,
         is_checkpoint=False, y_sections=y_sections,
     )
+    cache_stats = result["meta"]["environment_cache"]
+    print(f"[CACHE] meshes hit={cache_stats['mesh_hits']} miss={cache_stats['mesh_misses']}; "
+          f"raw sections hit={cache_stats['section_hits']} miss={cache_stats['section_misses']}")
     print("\n[SAVE] Writing final planning space JSON...")
     save_json(result, settings.SPACE_JSON)
 

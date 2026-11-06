@@ -20,6 +20,21 @@
         <p class="hint">读取管路点前，请在 CATIA 中打开包含命名点组的零件。</p>
         <p id="inputHint" class="hint">选择环境模型，读取命名点组后设置每根管的规格。</p>
       </section>
+      <section id="partPanel"><div class="section-head"><h2>环境零件约束 <span id="partCount" class="count">0</span></h2><span id="partState" class="tag">未选择</span></div>
+        <label class="field-label" for="partSelect">选择环境零件</label>
+        <select id="partSelect" aria-label="选择环境零件"><option value="">尚未读取环境零件</option></select>
+        <p id="partHint" class="hint">选择零件后，在右侧视图中高亮查看。</p>
+        <div id="partActions" class="button-row"><button id="addPart">添加零件</button><button id="updatePart">更新零件</button></div>
+        <details id="partRuleEditor" open hidden><summary>当前零件的管路约束</summary>
+          <label class="field-label" for="partRuleMode">避让方式</label>
+          <select id="partRuleMode"><option value="hard">必须避让</option><option value="ignore">仅显示，不参与避让</option></select>
+          <label class="field-label" for="partRuleClearance">管路外表面到零件的最小净空（mm）</label>
+          <input id="partRuleClearance" class="part-number" type="number" min="0" step="any" required inputmode="decimal">
+          <label class="check-label"><input id="partRuleSolid" type="checkbox"> 封闭轮廓内部作为实体障碍</label>
+          <p id="partRuleNotice" class="hint" role="status"></p>
+          <div id="partRuleActions" class="button-row"><button id="applyPartRule" class="primary">保存约束</button><button id="discardPartRule">撤销未保存修改</button></div>
+        </details>
+      </section>
       <section id="pipePanel"><div class="section-head"><h2>选择管路 <span id="pipeCount" class="count">0</span></h2><span id="modeLabel" class="tag">规格设置</span></div>
         <div id="pipeList"></div>
       </section>
@@ -47,12 +62,13 @@
         <p class="hint">提醒允许继续编辑和导出；缺少数据单独列出，不判定为合格。</p><div id="warnings"></div>
       </section>
       </div>
-      <div class="sidebar-bottom"><p id="operationError" role="alert" hidden></p><p id="exportState" class="hint" hidden></p><button id="plan" class="primary full">生成规划</button><button id="exportCatia" class="primary full" hidden>导出全部 CATPart</button><button id="showFolder" class="quiet full" hidden>打开保存目录</button></div>
+      <div class="sidebar-bottom"><p id="operationError" role="alert" hidden></p><p id="partDraftSummary" class="hint changed" role="status" hidden></p><p id="exportState" class="hint" hidden></p><button id="plan" class="primary full">生成规划</button><button id="exportCatia" class="primary full" hidden>导出全部 CATPart</button><button id="showFolder" class="quiet full" hidden>打开保存目录</button></div>
     </aside>
     <section id="viewer" aria-label="三维管路编辑视图">
       <canvas id="modelScene"></canvas><canvas id="scene" aria-label="管路拖动操作画布"></canvas>
       <div class="viewer-top"><div><span id="sceneTitle" class="scene-title">模型与端点</span><span id="sceneSubtitle">先选规格，再生成路线</span></div><div class="view-buttons"><button id="fit">适应视图</button><button id="iso">立体</button><button id="xy">俯视</button><button id="xz">正视</button><button id="yz">侧视</button></div></div>
       <div id="modelStatus" role="status">正在读取环境模型…</div>
+      <div id="modelSelection" role="status" hidden></div>
       <div id="emptyHint" class="empty-hint" hidden>读取管路点后，这里会显示每根管的起点与终点。</div>
       <div id="pickInfo" class="pick-info" hidden></div>
       <div class="navigation">拖动空白处旋转 · 中键平移 · 滚轮缩放 · Esc 取消拖动</div>

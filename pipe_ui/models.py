@@ -36,6 +36,7 @@ import uuid
 
 
 import numpy as np
+from .environment import parts_in
 
 
 def write_display_mesh(mesh, output):
@@ -75,7 +76,7 @@ class ModelStore:
     def __init__(self, base_dir, cache_dir, linear=8., angular=.5):
         self.base_dir, self.cache_dir = Path(base_dir).resolve(), Path(cache_dir).resolve()
         self.linear, self.angular = float(linear), float(angular)
-        self.items = []
+        self.items = [{**part, "status": "pending"} for part in parts_in(self.base_dir)]
         self.status, self.current = "idle", ""
         self.lock = threading.Lock()
         self.thread = None
@@ -90,7 +91,7 @@ class ModelStore:
     def mesh_path(self, identifier):
         with self.lock:
             return next((Path(i["path"]) for i in self.items
-                         if i["id"] == identifier and i["status"] == "ready"), None)
+                         if i.get("mesh_version") == identifier and i["status"] == "ready"), None)
 
     def start(self):
         if self.thread is not None:
@@ -108,28 +109,27 @@ class ModelStore:
             self.thread.join(timeout=5)
 
     def _load(self):
-        from occ_mesh import scan_step_files, component_rule
+        from occ_mesh import component_rule
+        from environment_cache import mesh_cache_key
         import settings
         try:
             if not self.base_dir.is_dir():
                 raise ValueError(f"数模目录不存在：{self.base_dir}")
-            files = scan_step_files(self.base_dir)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             with self.lock:
                 self.status = "loading"
-                self.items = [{"id": str(i), "name": p.name, "role": component_rule(p, settings)[0],
-                               "status": "pending"} for i, p in enumerate(files)]
-            for item, source in zip(self.items, files):
+            for item in self.items:
                 if self.stop_event.is_set():
                     return
-                stat = source.stat()
-                key = hashlib.sha256(json.dumps(["editor-mesh-v1", str(source.resolve()), stat.st_size,
-                    stat.st_mtime_ns, self.linear, self.angular]).encode()).hexdigest()
-                binary, meta = self.cache_dir / (key + ".bin"), self.cache_dir / (key + ".json")
+                source = self.base_dir / item["name"]
                 with self.lock:
                     self.current = source.name
                     item["status"] = "loading"
                 try:
+                    key = mesh_cache_key(source, self.linear, self.angular)
+                    binary, meta = self.cache_dir / (key + ".bin"), self.cache_dir / (key + ".json")
+                    with self.lock:
+                        item.update(mesh_version=key, role=component_rule(source, settings)[0])
                     details = None
                     if meta.is_file() and binary.is_file():
                         try:
@@ -155,7 +155,7 @@ class ModelStore:
                         details = json.loads(meta.read_text(encoding="utf-8"))
                     with self.lock:
                         item.update(details, status="ready", path=str(binary), cached=cached,
-                                    url="/api/model/" + item["id"])
+                                    url="/api/model/" + key)
                 except Exception as exc:
                     with self.lock:
                         item.update(status="error", error=str(exc))
