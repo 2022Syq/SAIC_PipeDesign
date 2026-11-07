@@ -8,6 +8,8 @@
 
 浏览器打开 `http://127.0.0.1:8765`。所有脚本及三维渲染均在本机，不依赖 CDN。
 
+环境装配件选择、CATProduct/CATPart 分流、IGES 导出和规划调用链见 [v2.0 环境装配件选择与导入全流程](../doc/v2.0_环境装配件选择与导入全流程.md)。
+
 1. 初始显示环境模型与起终点。当前工作区默认读取 `base/`、`outputs/multi_pipe_config_20261010.json` 和 `outputs/measured_points_20261010.json`；这些是被 Git 忽略的本地输入，新克隆的工作区不会自带。可通过 `--config`、`--points`、`--model-dir` 指定已有工程文件，也可以在工作台里选择模型并导入 CATIA 点组。CAD、测点和配置文件留在本地，不需要复制进源码仓库。
 2. “选择环境模型”支持 IGS、STEP、CATPart、CATProduct。选择 CATProduct 后，工作台先读取 Product 装配树，工程师勾选需要约束的 Product；每个选中的 Product 连同其子 Part 作为一个环境对象导出，父子 Product 不能重复选择。CATPart 已扁平化为 Body/HybridBody，不能恢复真实 Product 层级；按装配体选择时工作台会要求对应的原始 CATProduct，需要整体环境时请先导出整体 IGS。CATIA 格式通过 CATIA Automation 写入独立输出目录；“读取 CATIA 管路点”从已打开的零件识别完整命名点组。已有同编号配置的挂点归属和双管夹约束会保留。遇到新挂点缺少归属时明确报错，不猜测。
 3. 每根管选择工艺表中的管径/材料组合，点击“生成规划”。后台调用现有 `run_multi_pipe`，页面仅显示最终 engineered 曲线。首次模型网格化及规划可能较慢，页面保持任务状态；同一 CAD、端点和规划半径再次生成时会复用已完成的 `planning_space.json`，模型或端点变化后自动重新切片。
