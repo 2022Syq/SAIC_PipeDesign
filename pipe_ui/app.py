@@ -284,7 +284,28 @@ class Workbench:
             preview = inspect_product_tree(source)
             self.pending_environment_source = source
             return {"message": "已读取 CATProduct，请选择需要约束的装配件",
-                    "selection_required": True, "product_tree": preview["product_tree"]}
+                    "selection_required": True, "selection_kind": "product",
+                    "product_tree": preview["product_tree"]}
+        if source.suffix.lower() == ".catpart":
+            from .catia_environment import inspect_environment
+            preview = inspect_environment(source)
+            self.pending_environment_source = source
+            # CATPart has no Product occurrence tree.  Expose its real
+            # selectable Body/HybridBody containers as a flat list so a
+            # large Part is never silently expanded and exported in full.
+            nodes = []
+            for part in preview["parts"]:
+                nodes.append({
+                    "ref": part["source_ref"],
+                    "label": part["label"],
+                    "kind": part.get("container_path", "").split("/", 1)[0],
+                    "selectable": True,
+                    "geometry_count": part.get("geometry_count", 0),
+                    "children": [],
+                })
+            return {"message": f"已读取 CATPart，发现 {len(nodes)} 个可见几何容器，请选择需要约束的零件",
+                    "selection_required": True, "selection_kind": "catpart",
+                    "product_tree": nodes}
         self.pending_environment_source = None
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
@@ -298,19 +319,27 @@ class Workbench:
             raise ValueError("规划后不能更换环境模型")
         source = self.pending_environment_source
         if source is None:
-            raise ValueError("没有待确认的 CATProduct，请重新选择环境模型")
+            raise ValueError("没有待确认的 CATIA 环境文件，请重新选择环境模型")
         refs = args.get("refs")
         if not isinstance(refs, list):
             raise ValueError("Product 选择格式无效")
-        from .catia_environment import export_product_parts
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
-        result = export_product_parts(source, folder, refs)
+        if source.suffix.lower() == ".catproduct":
+            from .catia_environment import export_product_parts
+            result = export_product_parts(source, folder, refs)
+            message = f"已导入 {len(result['parts'])} 个 Product 装配件"
+        elif source.suffix.lower() == ".catpart":
+            from .catia_environment import export_environment_parts
+            result = export_environment_parts(source, folder, selected_refs=refs)
+            message = f"已导入 {len(result['parts'])} 个 CATPart 几何容器"
+        else:
+            raise ValueError("待确认的 CATIA 环境文件类型无效，请重新选择")
         parts = result["parts"]
         write_manifest(folder, parts)
         self._adopt_environment(folder, parts, {}, parts[0]["name"])
         self.pending_environment_source = None
-        return {"message": f"已导入 {len(parts)} 个 Product 装配件", "reset_models": True}
+        return {"message": message, "reset_models": True}
 
     @staticmethod
     def _import_environment_source(source, folder, selected_refs=None):

@@ -272,7 +272,9 @@ def _is_visible(document: Any, obj: Any) -> bool:
             if isinstance(value, bool):
                 return value
             if isinstance(value, (int, float)) and value in (0, 1):
-                return bool(value)
+                # CATIA uses the same enum as VisProperties here: 0 means
+                # shown and 1 means hidden.
+                return int(value) == 0
         except Exception:
             pass
     selection = _value(document, "Selection", "selection")
@@ -286,8 +288,14 @@ def _is_visible(document: Any, obj: Any) -> bool:
             return True
         result = props.GetShow()
         if isinstance(result, (tuple, list)):
-            result = result[0] if result else 1
-        return int(result) != 0
+            # pycatia/pywin32 expose CATIA's two out-values as
+            # ``(CatVisPropertyStatus, CatVisPropertyShow)``.  The status
+            # is zero on success; the actual show enum is the last value.
+            # Reading result[0] therefore marks every successfully queried
+            # object as hidden.
+            result = result[-1] if result else 0
+        # CATIA's show enum is inverted: 0 = shown, 1 = hidden.
+        return int(result) == 0
     except Exception:
         # A visibility query must never make an otherwise valid body vanish.
         return True

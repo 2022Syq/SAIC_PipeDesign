@@ -76,7 +76,7 @@
   </main>
   <footer><span id="indicator"></span><span id="status" role="status">正在连接本地工作台…</span></footer>
   <dialog id="sourceDialog" aria-labelledby="sourceDialogTitle"><h2 id="sourceDialogTitle">选择 CATIA 管路点组</h2><p class="hint">默认只选择第一组；需要规划多根管路时，再勾选其它点组。软件按完整起终点与方向点识别管路。</p><div id="sourceList"></div><div class="button-row"><button id="sourceConfirm" class="primary">读取所选点组</button><button id="sourceCancel">取消</button></div></dialog>
-  <dialog id="productDialog" aria-labelledby="productDialogTitle"><h2 id="productDialogTitle">选择环境装配件</h2><p id="productDialogHint" class="hint">树中只列 Product 装配件；每个 Product 下的 Part 只计入数量，不逐件列出。选中上级装配件后，其子项不再重复导出。</p><div id="productTree" role="tree" aria-label="CATIA 装配件"></div><div class="button-row"><button id="productConfirm" class="primary">导入所选装配件</button><button id="productCancel">取消</button></div></dialog>
+  <dialog id="productDialog" aria-labelledby="productDialogTitle"><h2 id="productDialogTitle">选择环境零件</h2><p id="productDialogHint" class="hint">请选择需要约束的环境零件。</p><div id="productTree" role="tree" aria-label="CATIA 环境零件"></div><div class="button-row"><button id="productConfirm" class="primary">导入所选零件</button><button id="productCancel">取消</button></div></dialog>
   <dialog id="demoDialog" aria-labelledby="demoDialogTitle"><h2 id="demoDialogTitle">修改挂点</h2><p>此入口仅用于演示。当前版本保持挂点位置与约束不变。</p><button id="demoClose">知道了</button></dialog>
   <script src="/viewport.js"></script><script src="/interaction.js"></script><script src="/app.js"></script>
 </body>

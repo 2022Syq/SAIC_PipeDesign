@@ -30,6 +30,45 @@ def straight_pipe(pipe_id="A", y=0, guardian=False):
 
 
 class PipeUiTests(unittest.TestCase):
+    def test_catpart_model_preview_requires_explicit_container_selection(self):
+        from pipe_ui.app import Workbench
+        app = Workbench.__new__(Workbench)
+        app.stage = "configure"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "front.CATPart"
+            source.touch()
+            preview = {"source": str(source), "parts": [{
+                "id": "part-1", "label": "Front / Body.1",
+                "source_ref": f"{source}::Body/Body.1",
+                "container_path": "Body/Body.1", "geometry_count": 2,
+            }]}
+            with patch("pipe_ui.catia_environment.inspect_environment", return_value=preview):
+                result = app.do_choose_model({"path": str(source)})
+            self.assertTrue(result["selection_required"])
+            self.assertEqual(result["selection_kind"], "catpart")
+            self.assertEqual(result["product_tree"][0]["kind"], "Body")
+            self.assertEqual(app.pending_environment_source, source.resolve())
+
+    def test_catpart_selection_exports_only_requested_refs(self):
+        from pipe_ui.app import Workbench
+        app = Workbench.__new__(Workbench)
+        app.stage = "configure"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "front.CATPart"
+            source.touch()
+            app.pending_environment_source = source.resolve()
+            exported = [{"id": "part-1", "name": "body.igs", "label": "Body.1"}]
+            with patch("pipe_ui.app.OUTPUT", Path(directory)), \
+                    patch("pipe_ui.catia_environment.export_environment_parts",
+                          return_value={"parts": exported}) as export, \
+                    patch.object(app, "_adopt_environment"):
+                result = app.do_choose_model_selection({"refs": [f"{source}::Body/Body.1"]})
+            export.assert_called_once()
+            self.assertEqual(export.call_args.kwargs["selected_refs"],
+                             [f"{source}::Body/Body.1"])
+            self.assertIn("CATPart", result["message"])
+            self.assertIsNone(app.pending_environment_source)
+
     def test_parameter_edits_are_saved_and_reach_engineering_profile(self):
         from main3 import make_engineering_params
         pipe, _ = straight_pipe()

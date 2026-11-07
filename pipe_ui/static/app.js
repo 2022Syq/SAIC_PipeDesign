@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const canvas=$("scene"), ctx=canvas.getContext("2d");
 let state={revision:0,routes:[],pipes:[],environment_parts:[]}, selected=0, inspected=0, selectedPart=null, picked=null, preview=null, gesture=null;
 let cameraBasis=presetBasis("iso"),center=[0,0,0],scale=1,pan=[0,0],width=1,height=1,frame=0;
-let editMode=true, busy=false, activeAction=null, mode="route", pending=null, sourceChoices=[],modelView=null,productTreeNodes=[],productSelection=new Set(),productParents=new Map(),productNodeMap=new Map();
+let editMode=true, busy=false, activeAction=null, mode="route", pending=null, sourceChoices=[],modelView=null,productTreeNodes=[],productSelection=new Set(),productParents=new Map(),productNodeMap=new Map(),productSelectionKind="product";
 let modelReady=false, modelFit=false, previewComponents=null;
 const loadedModels=new Map();
 // Drafts belong to stable part IDs, so polling and selecting another part keep edits.
@@ -179,9 +179,12 @@ function productTreeRow(node,depth){
 }
 function openProductDialog(result){
   const nodes=Array.isArray(result?.product_tree)?result.product_tree:Array.isArray(result?.products)?result.products:[];
-  if(!nodes.length){setStatus("CATIA 没有返回可选择的 Product 装配件","error");return;}
+  if(!nodes.length){setStatus("CATIA 没有返回可选择的环境零件","error");return;}
+  productSelectionKind=result.selection_kind||"product";
   productTreeNodes=nodes;productSelection=new Set();productParents=new Map();productNodeMap=new Map();indexProductTree(nodes);
-  $("productTree").replaceChildren(...nodes.map(node=>productTreeRow(node,0)));$("productDialogHint").textContent=result.message||"树中只列 Product 装配件；Part 只计入数量，不逐件列出。选中上级装配件后，其子项不再重复导出。";
+  $("productTree").replaceChildren(...nodes.map(node=>productTreeRow(node,0)));
+  $("productDialogTitle").textContent=productSelectionKind==="catpart"?"选择 CATPart 几何容器":"选择环境装配件";
+  $("productDialogHint").textContent=result.message||(productSelectionKind==="catpart"?"CATPart 没有 Product 装配树；请选择需要约束的 Body 或 HybridBody。":"树中只列 Product 装配件；Part 只计入数量，不逐件列出。选中上级装配件后，其子项不再重复导出。");
   $("productDialog").showModal();
 }
 function partMode(part){return part.role==="ignore"?"ignore":part.role==="obstacle"&&part.boundary==="hard"?"hard":"readonly";}
@@ -472,7 +475,7 @@ $("resultStep").onclick=()=>{
   else resetPanelScroll();
 };
 $("chooseModel").onclick=async()=>{const result=await job("choose_model",{},"请选择环境模型…");if(result?.selection_required)openProductDialog(result);};
-$("productConfirm").onclick=()=>{const refs=[...productSelection];if(!refs.length){setStatus("请至少选择一个 Product 装配件","error");return;}$("productDialog").close();job("choose_model_selection",{refs},"正在导出所选 Product 装配件…");};
+$("productConfirm").onclick=()=>{const refs=[...productSelection];if(!refs.length){setStatus(productSelectionKind==="catpart"?"请至少选择一个 CATPart 几何容器":"请至少选择一个 Product 装配件","error");return;}$("productDialog").close();job("choose_model_selection",{refs},productSelectionKind==="catpart"?"正在导出所选 CATPart 几何容器…":"正在导出所选 Product 装配件…");};
 $("productCancel").onclick=()=>$("productDialog").close();
 $("addPart").onclick=()=>job("add_part",{},"请选择要添加的环境零件…");
 $("updatePart").onclick=()=>{const part=currentPart();if(!part){setStatus("请先选择要更新的环境零件","error");return;}job("update_part",{name:part.name},"请选择替换当前零件的模型…");};
