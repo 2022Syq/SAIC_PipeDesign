@@ -125,6 +125,7 @@ class Workbench:
         self.job = {"status": "idle", "message": "准备导入模型与管路点"}
         self.error = None
         self.planning_process = None
+        self.pending_environment_source = None
 
     def _part_rule(self, name):
         """返回一个环境文件的完整规则，供页面和规划进程共用。"""
@@ -277,12 +278,39 @@ class Workbench:
         path = args.get("path") or self._choose("选择环境模型", [("环境模型", "*.igs *.iges *.step *.stp *.CATPart *.CATProduct")])
         if not path:
             return {"message": "已取消选择"}
+        source = Path(path).resolve()
+        if source.suffix.lower() == ".catproduct":
+            from .catia_environment import inspect_product_tree
+            preview = inspect_product_tree(source)
+            self.pending_environment_source = source
+            return {"message": "已读取 CATProduct，请选择需要约束的装配件",
+                    "selection_required": True, "product_tree": preview["product_tree"]}
+        self.pending_environment_source = None
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
-        parts = self._import_environment_source(Path(path), folder)
+        parts = self._import_environment_source(source, folder)
         write_manifest(folder, parts)
         self._adopt_environment(folder, parts, {}, parts[0]["name"])
         return {"message": f"已导入 {len(parts)} 个环境零件", "reset_models": True}
+
+    def do_choose_model_selection(self, args):
+        if self.stage != "configure":
+            raise ValueError("规划后不能更换环境模型")
+        source = self.pending_environment_source
+        if source is None:
+            raise ValueError("没有待确认的 CATProduct，请重新选择环境模型")
+        refs = args.get("refs")
+        if not isinstance(refs, list):
+            raise ValueError("Product 选择格式无效")
+        from .catia_environment import export_product_parts
+        folder = OUTPUT / "imports" / stamp()
+        folder.mkdir(parents=True)
+        result = export_product_parts(source, folder, refs)
+        parts = result["parts"]
+        write_manifest(folder, parts)
+        self._adopt_environment(folder, parts, {}, parts[0]["name"])
+        self.pending_environment_source = None
+        return {"message": f"已导入 {len(parts)} 个 Product 装配件", "reset_models": True}
 
     @staticmethod
     def _import_environment_source(source, folder, selected_refs=None):
@@ -678,7 +706,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求大小无效")
             args = json.loads(self.rfile.read(size))
             action = urlparse(self.path).path.removeprefix("/api/")
-            if action not in {"catia_sources", "import_catia", "choose_model", "add_part", "update_part",
+            if action not in {"catia_sources", "import_catia", "choose_model", "choose_model_selection", "add_part", "update_part",
                               "update_part_rule", "open_project", "configure", "resume_result", "plan",
                               "edit", "export", "show_folder"}:
                 return self.json({"error": "未知操作"}, 404)

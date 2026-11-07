@@ -89,6 +89,104 @@ def _collection_part(document: Any) -> Any:
     return _value(document, "Part", "part")
 
 
+def _collection_product(document: Any) -> Any:
+    """Return the root Product of a CATProduct document."""
+    return _value(document, "Product", "product")
+
+
+def _product_label(product: Any, fallback: str = "Product") -> str:
+    """Build a compact label while retaining the CATIA instance name."""
+    name = _name(product, fallback)
+    part_number = str(_value(product, "PartNumber", "part_number", default="") or "").strip()
+    if part_number and part_number != name:
+        return f"{part_number} / {name}"
+    return name
+
+
+def _product_children(product: Any) -> list[Any]:
+    collection = _value(product, "Products", "products")
+    if collection is None:
+        return []
+    return [item for index in range(1, _count(collection) + 1)
+            if (item := _item(collection, index)) is not None]
+
+
+def _product_tree_node(product: Any, path: str, *, root: bool = False) -> dict[str, Any]:
+    children = _product_children(product)
+    all_child_nodes = [_product_tree_node(child, f"{path}/Products/{index}")
+                       for index, child in enumerate(children, start=1)]
+    # Part occurrences remain counted but are not shown as selectable rows.
+    # Engineers choose Product assemblies; their child Part geometry is
+    # grouped into the selected Product during export.
+    child_nodes = [node for node in all_child_nodes if node["kind"] == "Product"]
+    part_count = sum(int(node["part_count"]) for node in all_child_nodes) if all_child_nodes else 1
+    return {
+        "ref": path,
+        "label": _product_label(product, "根装配" if root else "未命名装配件"),
+        "kind": "Product" if root or children else "Part",
+        "selectable": root or bool(children),
+        "part_count": part_count,
+        "children": child_nodes,
+    }
+
+
+def _product_tree(root_product: Any) -> list[dict[str, Any]]:
+    return [_product_tree_node(root_product, "Product", root=True)]
+
+
+def _resolve_product_ref(root_product: Any, ref: str) -> Any:
+    """Resolve a stable Product/Products/<index> path in a live CATIA tree."""
+    pieces = str(ref or "").split("/")
+    if not pieces or pieces[0] != "Product" or len(pieces) % 2 == 0:
+        raise ValueError(f"CATIA Product 来源引用无效：{ref}")
+    current = root_product
+    for offset in range(1, len(pieces), 2):
+        if pieces[offset] != "Products":
+            raise ValueError(f"CATIA Product 来源引用无效：{ref}")
+        try:
+            index = int(pieces[offset + 1])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"CATIA Product 来源引用无效：{ref}") from exc
+        children = _value(current, "Products", "products")
+        current = _item(children, index) if children is not None else None
+        if current is None:
+            raise ValueError(f"CATIA Product 来源对象不存在：{ref}")
+    return current
+
+
+def _validate_product_refs(refs: list[str]) -> list[str]:
+    cleaned = [str(ref).strip() for ref in refs if str(ref).strip()]
+    if not cleaned:
+        raise ValueError("请至少选择一个 Product 装配件")
+    if len(set(cleaned)) != len(cleaned):
+        raise ValueError("Product 装配件选择重复")
+    accepted: list[str] = []
+    for ref in sorted(cleaned, key=lambda value: (value.count("/"), value)):
+        if any(ref == parent or ref.startswith(parent + "/") for parent in accepted):
+            raise ValueError("不能同时选择 Product 和它的子装配件")
+        accepted.append(ref)
+    return accepted
+
+
+def inspect_product_tree(source: str | Path) -> dict[str, Any]:
+    """Read a CATProduct tree without exporting or modifying CAD data."""
+    source = Path(source).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"CATIA 环境文件不存在：{source}")
+    if source.suffix.lower() != ".catproduct":
+        raise ValueError("按 Product 选择必须提供原始 CATProduct 文件")
+    catia = _catia_application()
+    document = owned = None
+    try:
+        document, owned = _source_document(catia, source)
+        root_product = _collection_product(document)
+        if root_product is None:
+            raise ValueError(f"环境文件不是可读取的 CATProduct：{source.name}")
+        return {"source": str(source), "product_tree": _product_tree(root_product)}
+    finally:
+        _close_if_owned(document, bool(owned))
+
+
 def _iter_top_containers(part: Any) -> Iterable[tuple[Any, str]]:
     """Yield top-level bodies and geometrical sets with a CATIA path."""
     for collection_name, label in (("Bodies", "Body"), ("HybridBodies", "HybridBody")):
@@ -420,6 +518,70 @@ def _paste_export(catia: Any, source_document: Any, container: Any, target: Path
                 pass
 
 
+def _paste_product_export(catia: Any, source_document: Any, product: Any, target: Path) -> None:
+    """Copy one Product occurrence into a temporary CATProduct and export it.
+
+    Pasting a Product directly into a Part creates an empty IGES in CATIA V5.
+    A temporary CATProduct preserves the occurrence transform and its child
+    Part geometry before the neutral export.
+    """
+    documents = _value(catia, "Documents", "documents")
+    if documents is None:
+        raise RuntimeError("CATIA 未提供 Documents 集合")
+    temporary = None
+    source_selection = None
+    target_selection = None
+    try:
+        temporary = documents.Add("Product")
+        source_selection = _value(source_document, "Selection", "selection")
+        target_selection = _value(temporary, "Selection", "selection")
+        target_product = _collection_product(temporary)
+        if source_selection is None or target_selection is None or target_product is None:
+            raise RuntimeError("CATIA 文档不支持 Product Selection/PasteSpecial 导出")
+        source_selection.Clear()
+        source_selection.Add(product)
+        source_selection.Copy()
+        target_selection.Clear()
+        target_selection.Add(target_product)
+        try:
+            target_selection.PasteSpecial("CATProdCont")
+        except Exception as exc:
+            raise RuntimeError("CATIA PasteSpecial 无法复制 Product 装配件") from exc
+        try:
+            target_product.Update()
+        except Exception:
+            pass
+        target.parent.mkdir(parents=True, exist_ok=True)
+        ascii_dir = Path(tempfile.gettempdir()).resolve()
+        if not str(ascii_dir).isascii():
+            ascii_dir = Path("C:/v2_catia_export_tmp")
+        ascii_dir.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(prefix="wp_product_", suffix=".igs",
+                                             dir=ascii_dir, delete=False)
+        ascii_target = Path(handle.name)
+        handle.close()
+        ascii_target.unlink(missing_ok=True)
+        try:
+            temporary.ExportData(str(ascii_target), "igs")
+            if not ascii_target.is_file() or ascii_target.stat().st_size == 0:
+                raise RuntimeError(f"CATIA Product IGES 导出没有生成有效文件：{target.name}")
+            shutil.copy2(ascii_target, target)
+        finally:
+            ascii_target.unlink(missing_ok=True)
+    finally:
+        for selection in (source_selection, target_selection):
+            try:
+                if selection is not None:
+                    selection.Clear()
+            except Exception:
+                pass
+        if temporary is not None:
+            try:
+                temporary.Close()
+            except Exception:
+                pass
+
+
 def export_environment_parts(source: str | Path, output_dir: str | Path,
                              selected_refs: list[str] | None = None) -> dict[str, Any]:
     """导出环境零件并写入 ``environment_manifest.json``。
@@ -471,6 +633,71 @@ def export_environment_parts(source: str | Path, output_dir: str | Path,
             _paste_export(catia, source_document, container, target)
             exported = {**item, "name": name, "path": str(target)}
             manifest_parts.append(exported)
+        write_manifest(output_dir, manifest_parts)
+        return {"source": str(source), "output_dir": str(output_dir), "parts": manifest_parts}
+    finally:
+        _close_if_owned(source_document, bool(owned))
+
+
+def export_product_parts(source: str | Path, output_dir: str | Path,
+                         selected_refs: list[str]) -> dict[str, Any]:
+    """Export selected CATProduct occurrences as one environment object each.
+
+    A Product occurrence is copied to a temporary CATProduct through CATIA's
+    PasteSpecial operation.  Its child Part geometry remains one grouped
+    obstacle, while the occurrence path keeps repeated instances distinct.
+    """
+    source = Path(source).resolve()
+    output_dir = Path(output_dir).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"CATIA 环境文件不存在：{source}")
+    if source.suffix.lower() != ".catproduct":
+        raise ValueError("按 Product 导出必须提供原始 CATProduct 文件")
+    refs = _validate_product_refs(selected_refs)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    catia = _catia_application()
+    source_document = owned = None
+    try:
+        source_document, owned = _source_document(catia, source)
+        root_product = _collection_product(source_document)
+        if root_product is None:
+            raise ValueError(f"环境文件不是可读取的 CATProduct：{source.name}")
+        tree = _product_tree(root_product)[0]
+        nodes: dict[str, dict[str, Any]] = {}
+
+        def index(node: dict[str, Any]) -> None:
+            nodes[node["ref"]] = node
+            for child in node["children"]:
+                index(child)
+
+        index(tree)
+        missing = [ref for ref in refs if ref not in nodes]
+        if missing:
+            raise ValueError("CATProduct 中找不到所选装配件：" + ", ".join(missing))
+
+        manifest_parts = []
+        used_names: set[str] = set()
+        for index_number, ref in enumerate(refs, start=1):
+            product = _resolve_product_ref(root_product, ref)
+            item = nodes[ref]
+            stem = _safe_stem(item["label"])
+            name = f"{stem}.igs"
+            if name.casefold() in used_names:
+                name = f"{stem}_{index_number}.igs"
+            used_names.add(name.casefold())
+            target = output_dir / name
+            _paste_product_export(catia, source_document, product, target)
+            manifest_parts.append({
+                "id": _stable_id(source, ref),
+                "label": item["label"],
+                "source_ref": f"{source}::{ref}",
+                "container_path": ref,
+                "source": str(source),
+                "container_type": "Product",
+                "geometry_count": item["part_count"],
+                "name": name,
+                "path": str(target),
+            })
         write_manifest(output_dir, manifest_parts)
         return {"source": str(source), "output_dir": str(output_dir), "parts": manifest_parts}
     finally:

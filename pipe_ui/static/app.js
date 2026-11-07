@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const canvas=$("scene"), ctx=canvas.getContext("2d");
 let state={revision:0,routes:[],pipes:[],environment_parts:[]}, selected=0, inspected=0, selectedPart=null, picked=null, preview=null, gesture=null;
 let cameraBasis=presetBasis("iso"),center=[0,0,0],scale=1,pan=[0,0],width=1,height=1,frame=0;
-let editMode=true, busy=false, activeAction=null, mode="route", pending=null, sourceChoices=[],modelView=null;
+let editMode=true, busy=false, activeAction=null, mode="route", pending=null, sourceChoices=[],modelView=null,productTreeNodes=[],productSelection=new Set(),productParents=new Map(),productNodeMap=new Map();
 let modelReady=false, modelFit=false, previewComponents=null;
 const loadedModels=new Map();
 // Drafts belong to stable part IDs, so polling and selecting another part keep edits.
@@ -45,7 +45,7 @@ async function request(path,body) {
 }
 async function job(action,args={},message="正在处理…") {
   if(busy)return;
-  const replacesEnvironment=["choose_model","open_project","resume_result"].includes(action);
+  const replacesEnvironment=["choose_model","choose_model_selection","open_project","resume_result"].includes(action);
   if(partDrafts.size&&replacesEnvironment&&!window.confirm("有环境零件约束尚未保存。继续会放弃这些修改，是否继续？"))return;
   if(action==="plan"&&partDrafts.size){setStatus("请先保存或撤销环境零件约束，再生成规划。","error");return;}
   if(specsChanged()&&["resume_result","open_project"].includes(action)&&
@@ -132,6 +132,58 @@ function renderControls(){
   });
 }
 function currentPart(){return (state.environment_parts||[]).find(part=>String(part.id)===selectedPart);}
+function productRef(node){return String(node.ref||node.source_ref||node.id||"");}
+function productChildren(node){return Array.isArray(node.children)?node.children:[];}
+function indexProductTree(nodes,parentRef=""){
+  for(const node of nodes){
+    const ref=productRef(node);if(!ref)continue;
+    productNodeMap.set(ref,node);if(parentRef)productParents.set(ref,parentRef);
+    indexProductTree(productChildren(node),ref);
+  }
+}
+function productDescendantRefs(node){
+  const refs=[];for(const child of productChildren(node)){const ref=productRef(child);if(ref){refs.push(ref);refs.push(...productDescendantRefs(child));}}
+  return refs;
+}
+function hasSelectedProductAncestor(ref){let parent=productParents.get(ref);while(parent){if(productSelection.has(parent))return true;parent=productParents.get(parent);}return false;}
+function syncProductChecks(){
+  document.querySelectorAll("#productTree input[data-product-ref]").forEach(input=>{
+    const ref=input.dataset.productRef;input.checked=productSelection.has(ref);input.disabled=hasSelectedProductAncestor(ref);
+  });
+}
+function setProductSelection(ref,checked){
+  const node=productNodeMap.get(ref);if(!node)return;
+  if(checked){
+    let parent=productParents.get(ref);while(parent){productSelection.delete(parent);parent=productParents.get(parent);}
+    for(const childRef of productDescendantRefs(node))productSelection.delete(childRef);
+    productSelection.add(ref);
+  }else productSelection.delete(ref);
+  syncProductChecks();
+}
+function productTreeRow(node,depth){
+  const ref=productRef(node),children=productChildren(node),wrapper=element("div",undefined,"product-tree-node");
+  wrapper.dataset.productRef=ref;wrapper.dataset.depth=String(depth);
+  const row=element("div",undefined,"product-tree-row");row.setAttribute("role","treeitem");row.setAttribute("aria-level",String(depth+1));
+  const toggle=element("button",children.length?"▾":"","product-tree-toggle");toggle.type="button";toggle.setAttribute("aria-label",children.length?"折叠子装配件":"无子装配件");toggle.disabled=!children.length;
+  const childBox=element("div",undefined,"product-tree-children");
+  if(children.length){toggle.onclick=()=>{const collapsed=childBox.hidden=!childBox.hidden;toggle.textContent=collapsed?"▸":"▾";toggle.setAttribute("aria-expanded",String(!collapsed));};toggle.setAttribute("aria-expanded","true");}
+  const check=element("input");check.type="checkbox";check.dataset.productRef=ref;check.setAttribute("aria-label",`选择 ${node.label||ref}`);check.disabled=node.selectable===false;
+  check.onchange=()=>setProductSelection(ref,check.checked);
+  const label=element("label",undefined,"product-tree-label");label.append(element("span",node.label||ref));
+  label.onclick=event=>{if(event.target===label&&!check.disabled){check.checked=!check.checked;setProductSelection(ref,check.checked);}};
+  const meta=[];if(node.kind)meta.push(node.kind);if(Number.isFinite(node.part_count))meta.push(`${node.part_count} 个 Part`);if(Number.isFinite(node.geometry_count))meta.push(`${node.geometry_count} 个几何容器`);
+  if(meta.length)label.append(element("small",meta.join(" · "),"product-tree-meta"));
+  row.append(toggle,check,label);wrapper.append(row);
+  for(const child of children)childBox.append(productTreeRow(child,depth+1));
+  if(children.length)wrapper.append(childBox);return wrapper;
+}
+function openProductDialog(result){
+  const nodes=Array.isArray(result?.product_tree)?result.product_tree:Array.isArray(result?.products)?result.products:[];
+  if(!nodes.length){setStatus("CATIA 没有返回可选择的 Product 装配件","error");return;}
+  productTreeNodes=nodes;productSelection=new Set();productParents=new Map();productNodeMap=new Map();indexProductTree(nodes);
+  $("productTree").replaceChildren(...nodes.map(node=>productTreeRow(node,0)));$("productDialogHint").textContent=result.message||"树中只列 Product 装配件；Part 只计入数量，不逐件列出。选中上级装配件后，其子项不再重复导出。";
+  $("productDialog").showModal();
+}
 function partMode(part){return part.role==="ignore"?"ignore":part.role==="obstacle"&&part.boundary==="hard"?"hard":"readonly";}
 function partValues(part){return {mode:partMode(part),clearance:String(part.clearance??0),solid:!!part.solid};}
 function selectPart(id){selectedPart=id?String(id):null;renderPartPanel();renderControls();schedule();}
@@ -419,7 +471,9 @@ $("resultStep").onclick=()=>{
   if(state.stage!=="edit")job("resume_result",{},"正在返回已完成的规划结果…");
   else resetPanelScroll();
 };
-$("chooseModel").onclick=()=>job("choose_model",{},"请选择环境模型…");
+$("chooseModel").onclick=async()=>{const result=await job("choose_model",{},"请选择环境模型…");if(result?.selection_required)openProductDialog(result);};
+$("productConfirm").onclick=()=>{const refs=[...productSelection];if(!refs.length){setStatus("请至少选择一个 Product 装配件","error");return;}$("productDialog").close();job("choose_model_selection",{refs},"正在导出所选 Product 装配件…");};
+$("productCancel").onclick=()=>$("productDialog").close();
 $("addPart").onclick=()=>job("add_part",{},"请选择要添加的环境零件…");
 $("updatePart").onclick=()=>{const part=currentPart();if(!part){setStatus("请先选择要更新的环境零件","error");return;}job("update_part",{name:part.name},"请选择替换当前零件的模型…");};
 $("partSelect").onchange=event=>selectPart(event.target.value);
