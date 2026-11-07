@@ -287,25 +287,11 @@ class Workbench:
                     "selection_required": True, "selection_kind": "product",
                     "product_tree": preview["product_tree"]}
         if source.suffix.lower() == ".catpart":
-            from .catia_environment import inspect_environment
-            preview = inspect_environment(source)
-            self.pending_environment_source = source
-            # CATPart has no Product occurrence tree.  Expose its real
-            # selectable Body/HybridBody containers as a flat list so a
-            # large Part is never silently expanded and exported in full.
-            nodes = []
-            for part in preview["parts"]:
-                nodes.append({
-                    "ref": part["source_ref"],
-                    "label": part["label"],
-                    "kind": part.get("container_path", "").split("/", 1)[0],
-                    "selectable": True,
-                    "geometry_count": part.get("geometry_count", 0),
-                    "children": [],
-                })
-            return {"message": f"已读取 CATPart，发现 {len(nodes)} 个可见几何容器，请选择需要约束的零件",
-                    "selection_required": True, "selection_kind": "catpart",
-                    "product_tree": nodes}
+            self.pending_environment_source = None
+            raise ValueError(
+                "该 CATPart 没有可读取的 Product 装配树，不能按装配体选择。"
+                "请提供对应的原始 CATProduct；如果只需要整体环境，请先导出整体 IGS 后选择该 IGS。"
+            )
         self.pending_environment_source = None
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
@@ -329,10 +315,6 @@ class Workbench:
             from .catia_environment import export_product_parts
             result = export_product_parts(source, folder, refs)
             message = f"已导入 {len(result['parts'])} 个 Product 装配件"
-        elif source.suffix.lower() == ".catpart":
-            from .catia_environment import export_environment_parts
-            result = export_environment_parts(source, folder, selected_refs=refs)
-            message = f"已导入 {len(result['parts'])} 个 CATPart 几何容器"
         else:
             raise ValueError("待确认的 CATIA 环境文件类型无效，请重新选择")
         parts = result["parts"]
@@ -346,6 +328,11 @@ class Workbench:
         """CATIA 按原生对象导出；中性文件保留原文件坐标。"""
         source, folder = Path(source).resolve(), Path(folder)
         if source.suffix.lower() in {".catpart", ".catproduct"}:
+            if source.suffix.lower() == ".catpart" and not selected_refs:
+                raise ValueError(
+                    "CATPart 只有 Body/HybridBody 容器，无法恢复 Product 装配体；"
+                    "请使用原始 CATProduct，或先导出整体 IGS。"
+                )
             from .catia_environment import export_environment_parts
             return export_environment_parts(source, folder, selected_refs=selected_refs)["parts"]
         if source.suffix.lower() not in {".igs", ".iges", ".step", ".stp"}:
