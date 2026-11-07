@@ -2,11 +2,11 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>空调管路 · 建模工作台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/app.css">
+  <title>空调管路 · 建模工作台 v2.1</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <a class="skip-link" href="#inspector">跳到管路参数</a>
-  <header><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 24V14a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v4a6 6 0 0 0 6 6h2" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span><div><h1>空调管路</h1><span>建模工作台</span></div></div>
+  <header><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 24V14a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v4a6 6 0 0 0 6 6h2" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span><div><h1>空调管路</h1><span>建模工作台 · v2.1</span></div></div>
     <ol id="steps" aria-label="工作流程"><li class="active"><button id="configureStep" title="查看模型与规格">1 <span>模型与规格</span></button></li><li>2 <span>路径规划</span></li><li><button id="resultStep" disabled title="完成规划后可进入">3 <span>微调与导出</span></button></li></ol>
     <button id="openProject" class="quiet">打开已保存工程</button>
   </header>
@@ -16,9 +16,11 @@
       <section id="projectSummary"><details id="projectDetails" open><summary><span>工程来源</span><span id="modelSummary">读取中</span><span id="projectState" class="tag">读取中</span></summary><div class="project-content"><dl class="project-meta"><dt>环境</dt><dd id="modelName">正在读取…</dd><dt>管路点</dt><dd id="pointSource">尚未读取</dd></dl><p id="resultState" class="hint" hidden></p></div></details></section>
       <section id="planningPanel" hidden><div class="section-head"><h2>正在规划路径</h2><span id="elapsed" class="tag" role="timer" aria-live="off">已运行 0 秒</span></div><p id="planningProgress" role="status">正在准备规划…</p><p class="hint">完成后自动进入微调与导出，结果自动保存。</p></section>
       <section id="inputPanel"><div class="section-head"><h2>工程输入</h2></div>
-        <div class="button-row"><button id="chooseModel">选择环境模型</button><button id="readCatia">读取 CATIA 管路点</button></div>
-        <p class="hint">读取管路点前，请在 CATIA 中打开包含命名点组的零件。</p>
-        <p id="inputHint" class="hint">选择环境模型，读取命名点组后设置每根管的规格。</p>
+        <div class="button-row"><button id="chooseModel">选择环境模型</button><button id="browseReferences">选择点文档</button></div>
+        <label class="field-label" for="referencePath">CATIA 参考点文档</label>
+        <div class="reference-path"><input id="referencePath" type="text" placeholder="CATPart / CATProduct 路径" aria-label="CATIA 参考点文档路径"><button id="readReferences">读取</button></div>
+        <div class="button-row reference-actions"><button id="activeReferences" class="quiet small">读取当前 CATIA 文档</button><button id="readCatia" class="quiet small">旧命名点组</button></div>
+        <p id="inputHint" class="hint">选择环境和参考点文档，然后为每根管配对端点。</p>
       </section>
       <section id="partPanel"><div class="section-head"><h2>环境零件约束 <span id="partCount" class="count">0</span></h2><span id="partState" class="tag">未选择</span></div>
         <label class="field-label" for="partSelect">选择环境零件</label>
@@ -35,8 +37,13 @@
           <div id="partRuleActions" class="button-row"><button id="applyPartRule" class="primary">保存约束</button><button id="discardPartRule">撤销未保存修改</button></div>
         </details>
       </section>
-      <section id="pipePanel"><div class="section-head"><h2>选择管路 <span id="pipeCount" class="count">0</span></h2><span id="modeLabel" class="tag">规格设置</span></div>
+      <section id="pipePanel"><div class="section-head"><h2>管路配对 <span id="pipeCount" class="count">0</span></h2><button id="addDraftPipe" class="quiet small">＋ 添加管路</button><span id="modeLabel" class="tag">规格设置</span></div>
         <div id="pipeList"></div>
+      </section>
+      <section id="candidatePanel" hidden><div class="section-head"><h2>候选点 <span id="candidateCount" class="count">0</span></h2><button id="chooseReferenceScope" class="quiet small">指定集合</button><button id="cancelEndpointSlot" class="quiet small" hidden>结束选点</button></div>
+        <p id="endpointTarget" class="endpoint-target" role="status">先选择管路的起点或终点</p>
+        <input id="candidateSearch" type="search" placeholder="搜索点名称" aria-label="搜索候选点" autocomplete="off">
+        <div id="candidateList" role="group" aria-label="候选参考点"></div>
       </section>
       </div>
       <section id="editPanel" hidden>
@@ -62,7 +69,7 @@
         <p class="hint">提醒允许继续编辑和导出；缺少数据单独列出，不判定为合格。</p><div id="warnings"></div>
       </section>
       </div>
-      <div class="sidebar-bottom"><p id="operationError" role="alert" hidden></p><p id="partDraftSummary" class="hint changed" role="status" hidden></p><p id="exportState" class="hint" hidden></p><button id="plan" class="primary full">生成规划</button><button id="exportCatia" class="primary full" hidden>导出全部 CATPart</button><button id="showFolder" class="quiet full" hidden>打开保存目录</button></div>
+      <div class="sidebar-bottom"><p id="operationError" role="alert" hidden></p><p id="partDraftSummary" class="hint changed" role="status" hidden></p><p id="exportState" class="hint" hidden></p><button id="saveDraft" class="full">保存配置草稿</button><button id="plan" class="primary full">生成规划</button><button id="exportCatia" class="primary full" hidden>导出全部 CATPart</button><button id="showFolder" class="quiet full" hidden>打开保存目录</button></div>
     </aside>
     <section id="viewer" aria-label="三维管路编辑视图">
       <canvas id="modelScene"></canvas><canvas id="scene" aria-label="管路拖动操作画布"></canvas>
@@ -71,6 +78,7 @@
       <div id="modelSelection" role="status" hidden></div>
       <div id="emptyHint" class="empty-hint" hidden>读取管路点后，这里会显示每根管的起点与终点。</div>
       <div id="pickInfo" class="pick-info" hidden></div>
+      <div id="referenceSelection" class="reference-selection" role="status" hidden></div>
       <div class="navigation">拖动空白处旋转 · 中键平移 · 滚轮缩放 · Esc 取消拖动</div>
     </section>
   </main>
@@ -78,6 +86,8 @@
   <dialog id="sourceDialog" aria-labelledby="sourceDialogTitle"><h2 id="sourceDialogTitle">选择 CATIA 管路点组</h2><p class="hint">默认只选择第一组；需要规划多根管路时，再勾选其它点组。软件按完整起终点与方向点识别管路。</p><div id="sourceList"></div><div class="button-row"><button id="sourceConfirm" class="primary">读取所选点组</button><button id="sourceCancel">取消</button></div></dialog>
   <dialog id="productDialog" aria-labelledby="productDialogTitle"><h2 id="productDialogTitle">选择环境零件</h2><p id="productDialogHint" class="hint">请选择需要约束的环境零件。</p><div id="productTree" role="tree" aria-label="CATIA 环境零件"></div><div class="button-row"><button id="productConfirm" class="primary">导入所选零件</button><button id="productCancel">取消</button></div></dialog>
   <dialog id="demoDialog" aria-labelledby="demoDialogTitle"><h2 id="demoDialogTitle">修改挂点</h2><p>此入口仅用于演示。当前版本保持挂点位置与约束不变。</p><button id="demoClose">知道了</button></dialog>
-  <script src="/viewport.js"></script><script src="/interaction.js"></script><script src="/app.js"></script>
+  <dialog id="referenceDialog" aria-labelledby="referenceDialogTitle"><h2 id="referenceDialogTitle">选择参考几何来源</h2><p class="hint">选择专门放置参考点线的 Part 或几何图形集。</p><input id="referenceScopeSearch" type="search" placeholder="搜索来源" aria-label="搜索参考几何来源"><div id="referenceScopeList"></div><div class="button-row"><button id="referenceConfirm" class="primary">读取所选点线</button><button id="referenceCancel">取消</button></div></dialog>
+  <dialog id="directionDialog" aria-labelledby="directionTitle"><h2 id="directionTitle">接口方向</h2><label class="field-label" for="directionMode">方向来源</label><select id="directionMode"><option value="axis">坐标轴方向</option><option value="line">CATIA 直线</option><option value="vector">XYZ 向量</option></select><div id="directionAxisBox"><label class="field-label" for="directionAxis">全局坐标轴</label><select id="directionAxis"><option value="1,0,0">+X</option><option value="-1,0,0">−X</option><option value="0,1,0">+Y</option><option value="0,-1,0">−Y</option><option value="0,0,1">+Z</option><option value="0,0,-1">−Z</option></select></div><div id="directionLineBox" hidden><label class="field-label" for="directionLine">参考直线</label><select id="directionLine"></select></div><div id="directionVectorBox" hidden><div class="vector-inputs"><label>X<input id="directionX" type="number" step="any"></label><label>Y<input id="directionY" type="number" step="any"></label><label>Z<input id="directionZ" type="number" step="any"></label></div></div><p id="directionPreview" class="hint"></p><p id="directionError" class="direction-error" role="alert" hidden></p><div class="button-row"><button id="directionReverse">反向</button><button id="directionConfirm" class="primary">确定方向</button><button id="directionCancel">取消</button></div></dialog>
+  <script src="/viewport.js"></script><script src="/interaction.js"></script><script src="/endpoint-picker.js"></script><script src="/app.js"></script>
 </body>
 </html>

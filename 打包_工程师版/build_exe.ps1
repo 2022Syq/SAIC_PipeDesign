@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
+    [switch]$SkipExamplePoints,
     [string]$PublishFolder = "发布"
 )
 
@@ -11,6 +12,16 @@ $spec = Join-Path $packageRoot "管路工作台.spec"
 $buildRoot = Join-Path $packageRoot "构建临时"
 $publishRoot = Join-Path $packageRoot $PublishFolder
 $publishApp = Join-Path $publishRoot "管路工作台"
+
+# Resolve cleanup targets before any recursive removal. Output stays inside
+# this packaging directory, never the source workspace or a user CAD folder.
+$packagePrefix = [IO.Path]::GetFullPath($packageRoot).TrimEnd('\') + '\'
+foreach ($target in @($buildRoot, $publishRoot)) {
+    $resolved = [IO.Path]::GetFullPath($target)
+    if (-not $resolved.StartsWith($packagePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "构建输出必须位于打包目录内：$resolved"
+    }
+}
 
 if (-not (Test-Path -LiteralPath $Python)) {
     throw "找不到 OCC Python：$Python。请用 -Python 指定实际解释器。"
@@ -59,7 +70,7 @@ if (-not $SkipCadData) {
 }
 
 $outputPath = Join-Path $publishApp "outputs"
-foreach ($name in @("multi_pipe_config_20261010.json", "measured_points_20261010.json")) {
+foreach ($name in $(if ($SkipExamplePoints) { @() } else { @("multi_pipe_config_20261010.json", "measured_points_20261010.json") })) {
     $source = Join-Path $projectRoot ("outputs\" + $name)
     if (Test-Path -LiteralPath $source) {
         Copy-Item -LiteralPath $source -Destination $outputPath -Force
@@ -74,6 +85,10 @@ foreach ($name in @("multi_pipe_config_20261010.json", "measured_points_20261010
 $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
+}
+$versionGuide = Join-Path $packageRoot "v2.1_使用说明.md"
+if (Test-Path -LiteralPath $versionGuide) {
+    Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp "v2.1_使用说明.md") -Force
 }
 
 # Keep only the reviewable publish directory; PyInstaller's intermediate

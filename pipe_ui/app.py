@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 from urllib.parse import urlparse
 import webbrowser
 
@@ -28,6 +29,7 @@ from .engineering import (COVERS, SADDLES, config_payload, default_hose, with_sp
                           edit_route, check_pairs)
 from .models import ModelStore
 from .environment import parts_in, write_manifest, copy_inputs, input_signature, validate_rule
+from .endpoint_drafts import from_config, validate_draft, build_config, merge_candidates
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
@@ -95,6 +97,7 @@ class Workbench:
         self.config = load_run_config(config_path, measured=points_path) if config_path else None
         if self.config:
             self.config = with_specs(self.config, {p.pipe_id: p.pipe_spec for p in self.config.pipes})
+        self.endpoint_draft = from_config(self.config)
         self.model_dir = Path(model_dir or settings.BASE_STEP_DIR).resolve()
         self.environment_rules_path = OUTPUT / "environment_parts.json"
         self.part_rules = {}
@@ -183,6 +186,10 @@ class Workbench:
             return {"token": self.token, "revision": self.revision, "stage": self.stage,
                     "model_name": self.model_dir.name,
                     "point_source": self.point_source,
+                    "endpoint_draft": copy.deepcopy(self._draft()),
+                    "spec_parameter_templates": {spec: parameter_rows(SimpleNamespace(
+                        pipe_spec=spec, required_clearance=0., required_hangers=(),
+                        engineering_parameters={})) for spec in COVERS},
                     "environment_parts": self._part_payload(),
                     "selected_part": getattr(self, "selected_part", None),
                     "environment_dirty": getattr(self, "environment_dirty", False),
@@ -229,6 +236,72 @@ class Workbench:
     def do_catia_sources(self, args):
         return {"sources": catia_sources()}
 
+    def _draft(self):
+        return getattr(self, "endpoint_draft", None) or from_config(self.config)
+
+    def _input_draft(self, args):
+        """Browser edits assignments; measured identities and coordinates stay server-owned."""
+        current = self._draft()
+        draft = copy.deepcopy(args.get("draft", current))
+        for key in ("candidates", "source", "scope_ids"):
+            if key in current:
+                draft[key] = copy.deepcopy(current[key])
+            else:
+                draft.pop(key, None)
+        return validate_draft(draft)
+
+    def _accept_draft(self, draft):
+        """Validate before replacing inputs or invalidating an earlier result."""
+        normalized = validate_draft(draft)
+        if normalized != self._draft():
+            self.routes = []
+            self.space_path, self.models_by_pipe = None, {}
+        self.endpoint_draft = normalized
+        return normalized
+
+    def do_reference_sources(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再读取参考点线")
+        from .catia_references import inspect_references
+        path = args.get("path")
+        if not path and not args.get("active"):
+            path = self._choose("选择参考点线文档", [("CATIA 文档", "*.CATPart *.CATProduct")])
+            if not path:
+                return {"cancelled": True, "message": "已取消选择"}
+        return inspect_references(path)
+
+    def do_reference_import(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再读取参考点线")
+        from .catia_references import read_references
+        draft = self._input_draft(args)
+        result = read_references(args.get("path"), args.get("scope_ids", []))
+        result["scope_ids"] = args.get("scope_ids", [])
+        self._accept_draft(merge_candidates(draft, result))
+        self.point_source = result["source"]["label"]
+        return {"message": "已读取参考点线"}
+
+    def do_update_draft(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再修改端点")
+        self._accept_draft(self._input_draft(args))
+        return {"message": "端点设置已更新"}
+
+    def do_save_draft(self, args):
+        if self.stage != "configure":
+            raise ValueError("请先返回模型与规格，再保存输入草稿")
+        draft = self._input_draft(args)
+        folder = Path(args.get("directory") or OUTPUT / "drafts" / stamp())
+        path = folder / "ui_project.json"
+        write_json(path, {"schema_version": "2.1", "project_kind": "endpoint_draft",
+            "endpoint_draft": draft, "model_dir": str(self.model_dir),
+            "point_source": self.point_source, "part_rules": self._environment_rules(),
+            "selected_part": getattr(self, "selected_part", None),
+            "environment_signature": input_signature(self.model_dir)})
+        self._accept_draft(draft)
+        self.saved = str(folder)
+        return {"message": f"草稿已保存：{path}", "path": str(path)}
+
     def do_import_catia(self, args):
         if self.stage != "configure":
             raise ValueError("规划后不能更换端点，请重新导入工程")
@@ -267,6 +340,7 @@ class Workbench:
                 "pipe_segments": [default_hose("metal_9")]} for p in points["pipes"]]})
         write_json(OUTPUT / "measured_points.json", points)
         self.config = config
+        self.endpoint_draft = from_config(config)
         self.point_source = " / ".join(dict.fromkeys(s["document"] for s in args["sources"]))
         self.routes = []
         self.space_path, self.models_by_pipe = None, {}
@@ -444,6 +518,30 @@ class Workbench:
         if not path:
             return {"message": "已取消打开"}
         data = read_json(path)
+        if data.get("project_kind") == "endpoint_draft" or ("pipes" in data and "config" not in data):
+            config = RunConfig.from_dict(data) if "pipes" in data else None
+            draft = validate_draft(data["endpoint_draft"]) if config is None else from_config(config)
+            model_dir = Path(data.get("model_dir", self.model_dir))
+            if not model_dir.is_dir():
+                raise ValueError("工程环境目录不存在，请恢复环境目录后打开")
+            reset_models = model_dir != self.model_dir
+            if reset_models:
+                self.models.close()
+                self.models = ModelStore(model_dir, OUTPUT / "mesh_cache")
+                self.models.start()
+            self.model_dir, self.config = model_dir, config
+            self.endpoint_draft = draft
+            self.routes, self.space_path, self.models_by_pipe = [], None, {}
+            self.stage = "configure"
+            self.point_source = data.get("point_source", (draft.get("source") or {}).get("label", Path(path).name))
+            if config is None:
+                self.part_rules = data.get("part_rules", {})
+                self.selected_part = data.get("selected_part")
+            self.environment_dirty = True
+            self.result_project = None
+            self.saved = str(Path(path).resolve().parent)
+            self._save_environment_rules()
+            return {"message": "已打开输入草稿", "reset_models": reset_models}
         if "config" in data:
             config = RunConfig.from_dict(data["config"])
             model_dir = Path(data["model_dir"])
@@ -468,6 +566,7 @@ class Workbench:
         if any(not r["geometry_report"]["valid"] or not r["protected_waypoint_geometry"]["valid"] for r in updated):
             raise ValueError("工程曲线与固定起终点、接口方向或挂点不一致，原工程已保留")
         check_pairs(updated, config)
+        draft = validate_draft(data["endpoint_draft"]) if "endpoint_draft" in data else from_config(config)
         reset_models = model_dir != self.model_dir
         if reset_models:
             self.models.close()
@@ -475,6 +574,7 @@ class Workbench:
             self.models = ModelStore(model_dir, OUTPUT / "mesh_cache")
             self.models.start()
         self.config, self.routes, self.stage = config, updated, "edit"
+        self.endpoint_draft = draft
         self.point_source = data.get("point_source", "已保存工程（未记录点来源）")
         self.part_rules = data.get("part_rules", {})
         self.selected_part = data.get("selected_part")
@@ -520,12 +620,22 @@ class Workbench:
         return result
 
     def do_plan(self, args):
-        if self.stage != "configure" or not self.config:
+        if self.stage != "configure":
             raise ValueError("请先识别管路并选择规格")
+        draft = self._input_draft(args)
+        base_config = build_config(draft)
         mesh = self.models.snapshot()
         if mesh["status"] != "done" or not mesh["items"] or any(i["status"] != "ready" for i in mesh["items"]):
             raise ValueError("环境模型尚未完整读取，请等待模型加载完成")
-        config = with_specs(self.config, args["specs"], args.get("parameters"))
+        selected_ids = {p.pipe_id for p in base_config.pipes}
+        selections = {p.pipe_id: args.get("specs", {}).get(p.pipe_id, p.pipe_spec) for p in base_config.pipes}
+        edits = {key: value for key, value in args.get("parameters", {}).items() if key in selected_ids}
+        config = with_specs(base_config, selections, edits)
+        for row in draft["pipes"]:
+            pipe = next((p for p in config.pipes if p.pipe_id == row["pipe_id"]), None)
+            if pipe is not None:
+                row["pipe_spec"] = pipe.pipe_spec
+                row["config"] = config_payload(RunConfig((pipe,)))["pipes"][0]
         effective_part_rules = self._environment_rules()
         reuse_space_json = None
         if self.space_path and not self.environment_dirty:
@@ -572,6 +682,9 @@ class Workbench:
             self.job["progress"] = {"message": "正在校核并保存最终路线", "completed": 0, "total": len(config.pipes)}
         self.update_planning_progress(run_dir / "manifest.json")
         routes = read_json(run_dir / "routes_engineered.json")["routes"]
+        route_ids = [r.get("pipe_id") for r in routes]
+        if len(route_ids) != len(selected_ids) or set(route_ids) != selected_ids:
+            raise ValueError(f"规划结果与本次勾选的管路不一致。结果已保留：{run_dir}")
         if any(not r.get("segments") or r.get("diagnostic_only") for r in routes):
             raise ValueError(f"部分管路未生成可编辑工程曲线。结果已保留：{run_dir}。请检查失败原因。")
         space_path = str(run_dir / "planning_space.json")
@@ -581,6 +694,7 @@ class Workbench:
                     models_by_pipe[r["pipe_id"]]) for r in routes]
         check_pairs(updated, config)
         self.config, self.routes, self.stage = config, updated, "edit"
+        self.endpoint_draft = draft
         self.space_path, self.models_by_pipe = space_path, models_by_pipe
         self.environment_dirty = False
         self._save_environment_rules()
@@ -623,6 +737,7 @@ class Workbench:
     def save_project(self, folder):
         folder = Path(folder)
         project = {"config": config_payload(self.config), "model_dir": str(self.model_dir),
+                   "schema_version": "2.1", "endpoint_draft": copy.deepcopy(self._draft()),
                    "point_source": self.point_source,
                    "part_rules": self._environment_rules() if hasattr(self, "models") else {},
                    "environment_signature": input_signature(self.model_dir),
@@ -718,13 +833,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": "请求来源无效，请刷新工作台"}, 403)
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size < 1024*1024:
+            if not 0 < size < 16*1024*1024:
                 raise ValueError("请求大小无效")
             args = json.loads(self.rfile.read(size))
             action = urlparse(self.path).path.removeprefix("/api/")
             if action not in {"catia_sources", "import_catia", "choose_model", "choose_model_selection", "add_part", "update_part",
                               "update_part_rule", "open_project", "configure", "resume_result", "plan",
-                              "edit", "export", "show_folder"}:
+                              "edit", "export", "show_folder", "reference_sources", "reference_import",
+                              "update_draft", "save_draft"}:
                 return self.json({"error": "未知操作"}, 404)
             self.json(app.submit(action, args), 202)
         except (ValueError, KeyError) as exc:

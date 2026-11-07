@@ -52,7 +52,7 @@ def default_hose(spec):
 
 
 def config_payload(config):
-    return {"pipes": [asdict(p) for p in config.pipes],
+    return {**dict(config.metadata), "pipes": [asdict(p) for p in config.pipes],
             "double_clamps": [asdict(c) for c in config.double_clamps]}
 
 
