@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from shapely.geometry import box
 
 import main3
 
@@ -157,6 +158,88 @@ class EngineeringGeometryTests(unittest.TestCase):
         self.assertTrue(report["valid"], report)
         self.assertAlmostEqual(report["minimum_actual_bend_angle_deg"], 15.9453959009)
 
+    def test_split_arc_pieces_cannot_hide_a_physical_bend_over_the_maximum(self):
+        center = [0.0, 0.0, 0.0]
+        radius = 50.0
+        angles = [0.0, 40.0, 80.0, 120.0]
+        points = [
+            [radius * np.cos(np.radians(angle)), radius * np.sin(np.radians(angle)), 0.0]
+            for angle in angles
+        ]
+        segments = [
+            {"type": "arc", "center": center, "radius": radius, "angle_deg": 40.0,
+             "start": points[index], "end": points[index + 1]}
+            for index in range(3)
+        ]
+        route = {"segments": segments}
+        profile = main3.active_constraint_profile(overrides={"bend_angle_maximum": 90.0})
+        report = main3.validate_route_constraints(np.asarray(points), route, profile)
+        self.assertFalse(report["valid"])
+        failure = next(item for item in report["hard_failures"] if item["rule"] == "bend_angle_maximum")
+        self.assertAlmostEqual(failure["actual_deg"], 120.0)
+        self.assertEqual(failure["maximum_deg"], 90.0)
+        self.assertAlmostEqual(report["maximum_actual_bend_angle_deg"], 120.0)
+
+    def test_large_control_turn_cannot_bypass_maximum_by_the_old_exception(self):
+        guide = np.asarray([[0., 0., 0.], [100., 0., 0.], [50., 86.60254038, 0.]])
+        route = main3.build_line_arc_route(guide, 15.0, 90.0, 4.0, 90.0)
+        self.assertFalse(route["corner_angle_valid"])
+        self.assertAlmostEqual(route["corner_angle_violations"][0]["physical_turn_deg"], 120.0)
+
+    def test_engineer_maximum_is_per_pipe_and_sets_the_supplementary_corner_limit(self):
+        pipe = {
+            "pipe_id": "PIPE_LIMIT",
+            "pipe_spec": "metal_9",
+            "outer_radius": 4.5,
+            "engineering_parameters": {"bend_angle_maximum": 65.0},
+        }
+        params = main3.make_engineering_params(pipe)
+        self.assertEqual(params["physical_max_bend_angle_deg"], 65.0)
+        self.assertEqual(params["min_corner_angle_deg"], 115.0)
+        with self.assertRaisesRegex(ValueError, "less than 180"):
+            main3.active_constraint_profile(overrides={"bend_angle_maximum": 180.0})
+
+    def test_initial_engineering_uses_per_pipe_collision_sampling_without_changing_geometry(self):
+        model = main3.DualSectionModel(
+            [{"axis": "x", "value": 0.0, "polys": [box(-1000, -1000, 1000, 1000)], "raw": {}}],
+            [{"axis": "y", "value": 0.0, "polys": [box(-1000, -1000, 1000, 1000)], "raw": {}}],
+        )
+        pipe = {
+            "pipe_id": "SAMPLE", "pipe_spec": "metal_9", "outer_radius": 4.5,
+            "start": [0., 0., 0.], "goal": [100., 0., 0.],
+            "start_dir": [10., 0., 0.], "goal_dir": [110., 0., 0.],
+            "pipe_segments": [],
+        }
+        source = {"name": "SAMPLE", "path": [pipe["start"], pipe["goal"]], "search": {}}
+        default = main3.engineer_route(source, "red", main3.make_engineering_params(pipe, model))
+        fine_pipe = {**pipe, "engineering_parameters": {"collision_sample_step_mm": 2.0}}
+        fine = main3.engineer_route(source, "red", main3.make_engineering_params(fine_pipe, model))
+        self.assertGreater(fine["collision_report"]["total_samples"], default["collision_report"]["total_samples"])
+        self.assertEqual(default["collision_sample_step_mm"], 8.0)
+        self.assertEqual(fine["collision_sample_step_mm"], 2.0)
+        self.assertEqual(default["segments"], fine["segments"])
+        self.assertEqual(default["engineered_path"], fine["engineered_path"])
+        self.assertEqual(fine["collision_path"], fine["engineered_path"])
+
+    def test_metal_specs_use_saaa_straight_recommendations_and_limits(self):
+        expected = {
+            "metal_9": (15.0, 13.5, 9.0),
+            "metal_12": (20.0, 18.0, 12.0),
+            "metal_16": (25.0, 20.0, 16.0),
+            "metal_19_05": (27.5, 25.0, 20.0),
+        }
+        for spec_id, (bend_radius, straight_recommended, straight_minimum) in expected.items():
+            profile = main3.active_constraint_profile(spec_id)
+            self.assertEqual(profile["minimum_bend_radius"], bend_radius)
+            self.assertEqual(profile["straight_recommended"], straight_recommended)
+            self.assertEqual(profile["straight_minimum"], straight_minimum)
+        profile = main3.active_constraint_profile(
+            "metal_9",
+            overrides={"metal_bend_radius_minimum": 10.0, "straight_minimum": 5.0},
+        )
+        self.assertEqual(profile["minimum_bend_radius"], 15.0)
+        self.assertEqual(profile["straight_minimum"], 9.0)
+
     def test_adjust_small_end_bends_keeps_endpoints_and_directions(self):
         guide = np.asarray([
             [0., 0, 0], [30., 0, 0], [80., 3, 0],
@@ -250,9 +333,8 @@ class EngineeringGeometryTests(unittest.TestCase):
         self.assertIn("collision_report", result)
         self.assertIsNone(result["collision_report"])
 
-    def test_large_turn_adapts_radius_and_removes_short_endpoint_connector(self):
-        # 管3式路径：端部切向锚点后只有约 11 mm 的短连接段，挂点必须保持
-        # 直线穿过；统一 R15 会失败，工程化应在实际切线余量内选择更大的半径。
+    def test_large_turn_is_accepted_only_when_per_pipe_cap_allows_it(self):
+        # 该历史管3路径包含超过90度、但不超过120度的物理弯。
         guide = np.asarray([
             [-6.8618677, 396.8954579, 392.9177502],
             [-6.8618660, 404.5685038, 363.9156060],
@@ -278,6 +360,7 @@ class EngineeringGeometryTests(unittest.TestCase):
             "pipe_id": "PIPE_03",
             "pipe_spec": "metal_9",
             "outer_radius": 4.5,
+            "engineering_parameters": {"bend_angle_maximum": 120.0},
             "required_hangers": [{"name": "GUADIAN_03#1", "point": guardian}],
             "start": guide[0].tolist(),
             "goal": guide[-1].tolist(),
@@ -292,6 +375,118 @@ class EngineeringGeometryTests(unittest.TestCase):
         self.assertTrue(result["constraint_report"]["valid"])
         self.assertTrue(result["protected_waypoint_geometry"]["valid"])
         self.assertNotIn(guide[2].tolist(), result["control_path"])
+        self.assertAlmostEqual(result["physical_max_bend_angle_deg"], 120.0)
+
+    def test_endpoint_recovery_uses_distinct_bends_and_preserves_fixed_geometry(self):
+        control = np.array([[0, 0, 0], [30, 0, 0], [40, 0, 0],
+                            [20, 100, 0], [20, 200, 0], [20, 300, 0]], dtype=float)
+        guardian = control[4]
+        variants = main3._endpoint_transition_variants(
+            control, 15, [1, 0, 0], [0, 1, 0], [guardian], 9,
+            repair_large_turns=True, maximum_turn_deg=90,
+        )
+        self.assertTrue(variants)
+        self.assertLessEqual(len(variants), 54)
+        accepted = []
+        for variant in variants:
+            np.testing.assert_array_equal(variant[0], control[0])
+            np.testing.assert_array_equal(variant[-1], control[-1])
+            self.assertTrue(any(np.array_equal(point, guardian) for point in variant))
+            np.testing.assert_allclose(main3.norm(variant[1] - variant[0]), [1, 0, 0])
+            np.testing.assert_allclose(main3.norm(variant[-1] - variant[-2]), [0, 1, 0])
+            try:
+                built = main3.build_line_arc_route(
+                    variant, 15, 90, 4, 90, protected_points=[guardian],
+                    protected_straight_min_mm=15, minimum_straight_mm=9,
+                )
+            except main3.UniformBendRadiusError:
+                continue
+            profile = main3.active_constraint_profile("metal_9", 4.5, [])
+            report = main3.validate_route_constraints(built["sampled_path"], built, profile)
+            geometry = main3.validate_engineered_geometry(
+                built["segments"], control[0], control[-1], [1, 0, 0], [0, 1, 0],
+            )
+            if report["valid"] and geometry["valid"] and built["protected_waypoint_geometry"]["valid"]:
+                accepted.append((variant, built))
+        self.assertTrue(accepted)
+        variant, built = accepted[0]
+        bends = main3.physical_bends(built["segments"])
+        self.assertTrue(all(bend["angle_deg"] <= 90.0 + 1e-6 for bend in bends))
+        middle_lines = built["segments"][bends[0]["last_segment"] + 1:bends[1]["first_segment"]]
+        self.assertGreaterEqual(sum(main3.dist(item["start"], item["end"]) for item in middle_lines), 9.0)
+        strict = main3.build_line_arc_route(
+            variant, 15, 90, 4, 120, protected_points=[guardian],
+            protected_straight_min_mm=15, minimum_straight_mm=9,
+        )
+        self.assertFalse(strict["corner_angle_valid"], "A per-pipe 60-degree cap must still reject the 90-degree recovery")
+        self.assertEqual(main3._endpoint_transition_variants(
+            control, 15, [1, 0, 0], [0, 1, 0], [control[1]], 9,
+            repair_large_turns=True, maximum_turn_deg=90,
+        ), [])
+
+    def test_component_cad_uses_exact_arc_stations_independent_of_sampling(self):
+        # Sparse chords underestimate this bend by millimetres. They must not
+        # move the material boundaries or shorten the saved CATIA endpoint.
+        segments = [
+            {"type": "line", "start": [0., 0., 0.], "end": [100., 0., 0.]},
+            {"type": "arc", "start": [100., 0., 0.], "end": [150., 50., 0.],
+             "center": [100., 50., 0.], "radius": 50., "angle_deg": 90.},
+            {"type": "line", "start": [150., 50., 0.], "end": [150., 250., 0.]},
+        ]
+        exact_length = 300. + np.pi * 25.
+        coarse = np.array([segments[0]["start"], *[segment["end"] for segment in segments]])
+        fine = main3.sample_engineered_segments(segments, step=2., arc_step_deg=1.)
+        self.assertLess(main3.path_length(coarse), exact_length - 5.)
+        layouts, outputs = [], []
+        for sampled in (coarse, fine):
+            layout = main3._build_hose_layout_for_route(
+                sampled, [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}],
+                main3.settings.PIPE_SPECS, segments, {"pipe_radius": 4.5}, None,
+            )
+            layouts.append(layout)
+            self.assertAlmostEqual(layout["path_length_mm"], exact_length)
+            self.assertAlmostEqual(layout["position_s_mm"], exact_length / 2.)
+            components = main3.build_component_geometry(sampled, segments, layout, 8)
+            outputs.append(components)
+            self.assertEqual(components[0]["segments"][0]["start"], segments[0]["start"])
+            self.assertEqual(components[-1]["segments"][-1]["end"], segments[-1]["end"])
+            self.assertEqual(components[-1]["path"][-1], segments[-1]["end"])
+            self.assertAlmostEqual(sum(component["length_mm"] for component in components), exact_length)
+            for left, right in zip(components[:-1], components[1:]):
+                np.testing.assert_allclose(left["segments"][-1]["end"], right["segments"][0]["start"], atol=1e-12)
+        self.assertEqual(layouts[0], layouts[1])
+        self.assertEqual(outputs[0], outputs[1])
+
+        all_metal = {"components": [{"kind": "aluminum", "spec_id": "metal_9", "outer_radius": 4.5,
+                                     "start_s": 0., "end_s": exact_length}]}
+        component = main3.build_component_geometry(coarse, segments, all_metal, 8)[0]
+        self.assertEqual(component["segments"][-1]["end"], segments[-1]["end"])
+        self.assertAlmostEqual(component["end_s"], exact_length)
+        dense_component = main3.build_component_geometry(coarse, segments, all_metal, 8, sample_step=2.)[0]
+        self.assertEqual(dense_component["segments"], component["segments"])
+        self.assertGreater(len(dense_component["path"]), len(component["path"]))
+
+        # Sleeve clearance samples the same exact arc interval, including
+        # boundaries even when the display polyline has no interior points.
+        raw = {"hard_obstacle_section_lines": [{"name": "fixture", "lines": []}]}
+        model = main3.DualSectionModel(
+            [{"axis": "x", "value": 0., "polys": [box(-1000, -1000, 1000, 1000)], "raw": raw}],
+            [{"axis": "y", "value": 0., "polys": [box(-1000, -1000, 1000, 1000)], "raw": raw}],
+        )
+        observed = []
+        for sampled in (coarse, fine):
+            points = []
+            def record_point(point, component):
+                points.append(list(point))
+                return 100.
+            with patch.object(main3, "distance_to_component_lines", side_effect=record_point):
+                main3.validate_route_constraints(
+                    sampled, {"segments": segments}, main3.active_constraint_profile("metal_9", 4.5, []),
+                    collision_model=model, sleeve_specs=[{"spec": "metal_9", "start_s": 110., "end_s": 140.}],
+                )
+            observed.append(points)
+        self.assertTrue(observed[0])
+        self.assertEqual(observed[0], observed[1])
 
 
 if __name__ == "__main__":

@@ -32,7 +32,9 @@ HANGER_POINT_DISTANCE_RANGE = 100.0
 
 # 空调管规格。金属管是连续芯管，胶管只在指定管段外包覆。
 # SAAA 表中的 R15、R20 等表示最低中心线弯曲半径，实际半径允许等于或大于该值。
-# minimum_bend_radius 是硬下限：金属管取 max(SAAA 最低值, 1.5D)，胶管取 SAAA 最低值。
+# 金属弯管半径采用 SAAA 表值作为最低值；不叠加 1.5D。
+# 直线段推荐值和极限值分别按 SAAA F2:F5 执行；F1 的 1.5D 是模具夹痕说明，不替代各规格极限值。
+# 金属和胶管半径均不得低于对应规格表值；胶管最小弯曲半径按 SAAA 原表执行。
 # recommended_bend_radius 仅提供搜索参考值，使用时会提升到至少 minimum_bend_radius；
 # 它不是最终固定值或上限。最终半径由直线余量、端点切向、挂点和净空共同确定，
 # 同一路线统一使用选中的实际半径，例如 metal_9 的最低 R15 可采用 R22。
@@ -82,7 +84,7 @@ PIPE_SPECS = {
         "wall_thickness": 1.5,
         "flexibility": "rigid",
         "recommended_bend_radius": 27.5,
-        "minimum_bend_radius": 28.575,
+        "minimum_bend_radius": 27.5,
         "straight_recommended": 25.0,
         "straight_minimum": 20.0,
     },
@@ -311,8 +313,12 @@ BIDIR_DISTANCE_PNG = OUTPUT_DIR / "route_bidirectional_distance.png"
 ENGINEERING_SOURCE_ROUTE_NAME = None
 # 仅作为旧 route JSON 缺少半径字段时的几何兜底；空调管主流程使用 PIPE_SPECS。
 ENGINEERING_BEND_RADIUS = 150.0
-# Main3 转角两侧直线的最小内部夹角（度），小于该值的尖角不允许；同时作为单段圆弧最大分段角。
-ENGINEERING_MAX_BEND_ANGLE_DEG = 90.0
+# 圆弧primitive的最大分段角。此项只控制CATIA弧段数量，不决定完整物理弯角上限。
+ENGINEERING_ARC_SEGMENT_MAX_ANGLE_DEG = 90.0
+# 单个制造弯（连续同圆弧段合计）的最大物理转角；可由每根管的工程参数覆盖。
+ENGINEERING_PHYSICAL_MAX_BEND_ANGLE_DEG = 90.0
+# 兼容旧调用方；新代码应明确使用上面两个独立参数。
+ENGINEERING_MAX_BEND_ANGLE_DEG = ENGINEERING_ARC_SEGMENT_MAX_ANGLE_DEG
 ENGINEERING_ARC_SAMPLE_ANGLE_DEG = 4.0
 ENGINEERING_SIMPLIFY_TOLERANCE = 25.0
 # Main3 主要布置转角数量上限，不包含起点和终点各自的必要切向过渡。
@@ -333,8 +339,7 @@ ENGINEERING_FILLET_MIN_STRAIGHT_MM = 5.0
 # 含真实大转角的路线按该步长搜索可制造统一半径（mm）；最低值取规格硬下限，
 # 搜索上界由各角切线余量估算，可超过搜索参考值；候选仍须通过几何与净空验收。
 ENGINEERING_ADAPTIVE_BEND_RADIUS_STEP_MM = 1.0
-# 物理转角超过该值时视为需要圆弧处理的大弯，不再按补角阈值判为尖角；
-# 最终仍由统一弯曲半径、净空和端点连续性验收。
+# 历史兼容参数；物理弯角现在由 ENGINEERING_PHYSICAL_MAX_BEND_ANGLE_DEG 硬性校核。
 ENGINEERING_ALLOW_LARGE_TURN_AFTER_DEG = 90.0
 # 硬挂点中心线两侧的最小直线长度；挂点处必须沿同一切向穿过。
 ENGINEERING_HARD_WAYPOINT_MIN_STRAIGHT_MM = 15.0

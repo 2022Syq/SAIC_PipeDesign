@@ -164,6 +164,190 @@ def vec_unit(v):
     return [float(x) / n for x in v]
 
 
+def vec_cross(a, b):
+    return [
+        float(a[1]) * float(b[2]) - float(a[2]) * float(b[1]),
+        float(a[2]) * float(b[0]) - float(a[0]) * float(b[2]),
+        float(a[0]) * float(b[1]) - float(a[1]) * float(b[0]),
+    ]
+
+
+def vec_dot(a, b) -> float:
+    return sum(float(a[i]) * float(b[i]) for i in range(3))
+
+
+def segment_tangents(segment: dict) -> tuple[list[float], list[float]]:
+    start, end = segment["start"], segment["end"]
+    if segment.get("type") == "line":
+        direction = vec_unit(vector(start, end))
+        return direction, direction
+    center = segment["center"]
+    start_radius = vector(center, start)
+    end_radius = vector(center, end)
+    normal = vec_unit(vec_cross(start_radius, end_radius))
+    return (
+        vec_unit(vec_cross(normal, start_radius)),
+        vec_unit(vec_cross(normal, end_radius)),
+    )
+
+
+def physical_bend_angles(segments: list[dict]) -> list[float]:
+    """Sum adjacent arc pieces from one circle into manufacturing bends."""
+    bends = []
+    for index, segment in enumerate(segments):
+        if segment.get("type") != "arc":
+            continue
+        radius = float(segment["radius"])
+        angle = abs(float(segment["angle_deg"]))
+        if (bends and bends[-1]["last_segment"] == index - 1
+                and vec_norm(vector(bends[-1]["center"], segment["center"])) < 1e-5
+                and abs(bends[-1]["radius"] - radius) < 1e-6):
+            bends[-1]["last_segment"] = index
+            bends[-1]["angle_deg"] += angle
+        else:
+            bends.append({
+                "last_segment": index,
+                "center": segment["center"],
+                "radius": radius,
+                "angle_deg": angle,
+            })
+    return [bend["angle_deg"] for bend in bends]
+
+
+def validate_centerline_segments(segments: list[dict], *, route_name: str = "route") -> None:
+    """Reject sampled polylines, malformed arcs and non-tangent joins before CATIA."""
+    if not segments:
+        raise ValueError(f"Route {route_name} has no line/arc segments.")
+
+    tangents = []
+    tolerance = 1e-3
+    for index, segment in enumerate(segments):
+        segment_type = segment.get("type")
+        if segment_type not in {"line", "arc"}:
+            raise ValueError(f"Route {route_name} segment {index + 1} is not a line or true arc.")
+        start, end = segment["start"], segment["end"]
+        if any(len(point) != 3 or any(not math.isfinite(float(value)) for value in point)
+               for point in (start, end)):
+            raise ValueError(f"Route {route_name} segment {index + 1} has non-finite coordinates.")
+        length = vec_norm(vector(start, end))
+        if not math.isfinite(length) or length <= tolerance:
+            raise ValueError(f"Route {route_name} segment {index + 1} has zero length.")
+        if segment_type == "arc":
+            center = segment["center"]
+            if len(center) != 3 or any(not math.isfinite(float(value)) for value in center):
+                raise ValueError(f"Route {route_name} arc {index + 1} has non-finite center data.")
+            radius = float(segment.get("radius", 0.0))
+            declared_angle = float(segment.get("angle_deg", 0.0))
+            if not math.isfinite(radius) or not math.isfinite(declared_angle):
+                raise ValueError(f"Route {route_name} arc {index + 1} has non-finite radius or angle data.")
+            actual_start_radius = vec_norm(vector(center, start))
+            actual_end_radius = vec_norm(vector(center, end))
+            if (radius <= 0 or not math.isfinite(actual_start_radius) or not math.isfinite(actual_end_radius)
+                    or max(abs(actual_start_radius - radius), abs(actual_end_radius - radius)) > tolerance):
+                raise ValueError(f"Route {route_name} arc {index + 1} has inconsistent radius data.")
+            cos_angle = max(-1.0, min(1.0, vec_dot(
+                vec_unit(vector(center, start)), vec_unit(vector(center, end))
+            )))
+            actual_angle = math.degrees(math.acos(cos_angle))
+            declared_angle = abs(declared_angle)
+            if not 0.0 < actual_angle < 180.0 or abs(actual_angle - declared_angle) > 1e-3:
+                raise ValueError(f"Route {route_name} arc {index + 1} has invalid sweep angle data.")
+        tangents.append(segment_tangents(segment))
+        if index and vec_norm(vector(segments[index - 1]["end"], start)) > tolerance:
+            raise ValueError(f"Route {route_name} segments {index} and {index + 1} do not meet.")
+
+    # Match main3's G1 tolerance; a loose 0.5-degree allowance can accept
+    # hundreds of short straight chords as a supposedly smooth bend.
+    tangent_cosine = math.cos(math.radians(1e-4))
+    for index, (left, right) in enumerate(zip(tangents, tangents[1:]), start=1):
+        if vec_dot(left[1], right[0]) < tangent_cosine:
+            raise ValueError(f"Route {route_name} segments {index} and {index + 1} are not tangent-continuous.")
+
+
+def validate_catia_route_geometry(route: dict) -> None:
+    """Validate export-critical bend rules independently of historical reports.
+
+    Older route JSON files may omit constraint reports.  Their line/arc geometry
+    remains authoritative, so CATPart export must re-check the SAAA radius,
+    uniform metal radius, hose radius, and complete-bend angle here.
+    """
+    route_name = safe_name(route.get("name", "route"))
+    segments = route.get("segments") or []
+    validate_centerline_segments(segments, route_name=route_name)
+
+    try:
+        maximum_angle = float(route.get(
+            "physical_max_bend_angle_deg",
+            getattr(settings, "ENGINEERING_PHYSICAL_MAX_BEND_ANGLE_DEG", 90.0),
+        ))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("CATPart export requires a finite physical bend-angle limit.") from exc
+    if not math.isfinite(maximum_angle) or not 0.0 < maximum_angle < 180.0:
+        raise ValueError("CATPart export requires a physical bend-angle limit between 0 and 180 degrees.")
+    excessive = [angle for angle in physical_bend_angles(segments) if angle > maximum_angle + 1e-6]
+    if excessive:
+        raise ValueError(
+            f"CATPart export blocked: complete bend angle {max(excessive):.3f}° "
+            f"exceeds the {maximum_angle:.3f}° limit."
+        )
+
+    components = route.get("component_segments") or []
+    metal_groups = [component for component in components if component.get("kind") == "aluminum"] if components else [{"segments": segments}]
+    for component in components:
+        component_segments = component.get("segments") or []
+        if component_segments:
+            validate_centerline_segments(component_segments, route_name=f"{route_name} {component.get('kind', 'component')}")
+
+    def required_radius(spec_id, kind, *configured_minima):
+        spec = getattr(settings, "PIPE_SPECS", {}).get(str(spec_id))
+        if not spec or spec.get("kind") != kind:
+            raise ValueError(f"CATPart export requires a known {kind} pipe spec for {route_name} arc geometry.")
+        minima = [float(spec["minimum_bend_radius"])]
+        minima.extend(float(value) for value in configured_minima if value is not None)
+        if any(not math.isfinite(value) or value <= 0 for value in minima):
+            raise ValueError(f"CATPart export requires a finite positive {kind} minimum bend radius.")
+        return max(minima)
+
+    overrides = route.get("engineering_parameters") or {}
+    report = route.get("constraint_report") or {}
+    route_metal_spec = route.get("core_spec") or route.get("active_pipe_spec") or route.get("pipe_spec") or report.get("active_spec")
+    metal_radii = []
+    for component in metal_groups:
+        arcs = [segment for segment in component.get("segments", []) if segment.get("type") == "arc"]
+        if not arcs:
+            continue
+        minimum = required_radius(
+            component.get("spec_id") or route_metal_spec, "metal",
+            component.get("minimum_bend_radius_mm"), report.get("minimum_bend_radius"),
+            overrides.get("metal_bend_radius_minimum"),
+        )
+        radii = [float(segment["radius"]) for segment in arcs]
+        metal_radii.extend(radii)
+        if min(radii) + 1e-6 < minimum:
+            raise ValueError(
+                f"CATPart export blocked: metal bend radius {min(radii):.3f} mm is below "
+                f"the {minimum:.3f} mm minimum."
+            )
+    if metal_radii and max(metal_radii) - min(metal_radii) > 1e-6:
+        raise ValueError("CATPart export blocked: metal bend radii are not uniform across the route.")
+
+    for component in components:
+        if str(component.get("kind")) != "hose":
+            continue
+        hose_arcs = [segment for segment in (component.get("segments") or []) if segment.get("type") == "arc"]
+        if not hose_arcs:
+            continue
+        hose_spec_id = component.get("spec_id") or route.get("cover_spec")
+        minimum = required_radius(hose_spec_id, "hose", component.get("minimum_bend_radius_mm"),
+                                  overrides.get("hose_bend_radius_minimum"))
+        radii = [float(segment["radius"]) for segment in hose_arcs]
+        if min(radii) + 1e-6 < minimum:
+            raise ValueError(
+                f"CATPart export blocked: hose bend radius {min(radii):.3f} mm is below "
+                f"the {minimum:.3f} mm minimum."
+            )
+
+
 def arc_midpoint(segment: dict) -> list[float]:
     center = segment["center"]
     start = segment["start"]
@@ -179,12 +363,11 @@ def arc_midpoint(segment: dict) -> list[float]:
 
 
 def set_arc_limitation(shape) -> None:
-    for value in (2, 1):
-        try:
-            shape.SetLimitation(value)
-            return
-        except Exception:
-            pass
+    """Require a trimmed three-point arc; a full circle is not an arc fallback."""
+    shape.SetLimitation(2)  # CATIA: 2 = Trimmed.
+    limitation = int(shape.GetLimitation())
+    if limitation != 2:
+        raise RuntimeError(f"CATIA did not retain trimmed-arc limitation (got {limitation}).")
 
 
 def create_arc_3pt(factory, part, hybrid_body, p_start, p_mid, p_end):
@@ -245,14 +428,10 @@ def create_join_centerline(factory, part, hybrid_body, curves):
     )
     for curve in curves[2:]:
         join.AddElement(part.CreateReferenceFromObject(curve))
-    try:
-        join.SetConnex(1)
-    except Exception:
-        pass
-    try:
-        join.SetManifold(1)
-    except Exception:
-        pass
+    # These CATIA Join checkers enforce a single connected, tangent chain.
+    join.SetConnex(True)
+    join.SetManifold(True)
+    join.SetTangencyContinuity(True)
     return append_shape(part, hybrid_body, join)
 
 
@@ -299,13 +478,19 @@ def create_circular_sweep(
     sweep = factory.AddNewSweepCircle(center_ref)
 
     # CATGSMCircularSweep_CenterAndRadius: circular profile from center curve + radius.
-    try_set_attr(sweep, "Mode", 6)
-    try_set_attr(sweep, "Context", 1)
-    try_set_attr(sweep, "TrimOption", 1)
-    try_set_attr(sweep, "SmoothActivity", False)
-    try_set_attr(sweep, "GuideDeviationActivity", False)
-    try_call(sweep, "SetRadius", 1, float(radius))
-    try_call(sweep, "SetRadius", 2, float(radius))
+    for attr_name, value in (
+        ("Mode", 6),
+        ("Context", 1),
+        ("TrimOption", 1),
+        ("SmoothActivity", False),
+        ("GuideDeviationActivity", False),
+    ):
+        if not try_set_attr(sweep, attr_name, value):
+            raise RuntimeError(f"CATIA could not set sweep {attr_name}={value}.")
+    if not try_call(sweep, "SetRadius", 1, float(radius)):
+        raise RuntimeError("CATIA could not set the first circular-sweep radius.")
+    if not try_call(sweep, "SetRadius", 2, float(radius)):
+        raise RuntimeError("CATIA could not set the second circular-sweep radius.")
 
     try_set_name(sweep, f"{route_name}_circular_sweep_r{radius:g}")
     set_visual_color(sweep, color)
@@ -391,6 +576,22 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     if route.get("diagnostic_only") or (not allow_constraint_warnings and (
             route.get("formal_valid") is False or route.get("exportable") is False)):
         raise ValueError("diagnostic or non-exportable routes cannot generate CATPart")
+    constraint_report = route.get("constraint_report") or {}
+    forbidden_export_rules = {
+        "bend_radius",
+        "uniform_bend_radius",
+        "hose_bend_radius",
+        "bend_angle_maximum",
+    }
+    forbidden_failures = [
+        item for item in constraint_report.get("hard_failures", [])
+        if item.get("rule") in forbidden_export_rules
+    ]
+    if forbidden_failures:
+        rules = ", ".join(sorted({str(item["rule"]) for item in forbidden_failures}))
+        raise ValueError(f"CATPart export blocked by bend geometry constraints: {rules}")
+    route_name = safe_name(route.get("name", "route"))
+    segments = route.get("segments") or []
     if not allow_constraint_warnings and (route.get("hard_conflicts") or route.get("inter_pipe_conflicts")):
         raise ValueError("routes with hard or inter-pipe conflicts cannot generate CATPart")
     if not allow_constraint_warnings and any(not item.get('valid', False) for item in route.get('double_clamp_reports', [])):
@@ -404,6 +605,8 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
         if isinstance(report, dict) and report.get("valid") is False:
             raise ValueError(f"route {key} is invalid; CATPart export is blocked")
 
+    validate_catia_route_geometry(route)
+
     win32 = import_catia_client()
     catia = win32.Dispatch("CATIA.Application")
     catia.Visible = bool(visible)
@@ -414,7 +617,6 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     part = part_doc.Part
 
     hybrid_bodies = part.HybridBodies
-    route_name = safe_name(route.get("name", "route"))
     try_set_part_identity(part_doc, part, route_name)
     nodes_body = hybrid_bodies.Add()
     try_set_name(nodes_body, f"{route_name}_nodes")
@@ -422,10 +624,6 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     try_set_name(curve_body, f"{route_name}_line_arc_center_curve")
 
     factory = part.HybridShapeFactory
-    segments = route.get("segments") or []
-    if not segments:
-        raise ValueError(f"Route {route_name} has no line/arc segments. Run main3.py first.")
-
     print(
         f"[CATIA] route={route.get('name')} "
         f"segments={len(segments)} radius={radius:.2f}"

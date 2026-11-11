@@ -104,7 +104,9 @@ def build_hose_layout(
 
     ``position_s_mm`` is the centre of the hose itself.  When omitted, the
     centre of the complete ``sleeve + hose + sleeve`` span is used.  The hose
-    follows the existing route samples; its bend radius is a warning only.
+    follows the existing exact line/arc geometry. A bend below the configured
+    minimum hose radius is a hard failure, including when other constraint
+    warnings are allowed.
     """
     path_length = _number(path_length, "path_length", minimum=0.0)
     entries = list(pipe_segments or ())
@@ -150,11 +152,12 @@ def build_hose_layout(
         if hose_length < minimum_length:
             hard_failures.append({"rule": "hose_length", "actual_mm": hose_length, "minimum_mm": minimum_length})
         sleeve_length = _number(raw.get("sleeve_length_mm", default_sleeve_length_mm), f"PIPE_SEGMENTS[{index}].sleeve_length_mm", minimum=1e-6)
-        minimum_radius = _number(
-            raw.get("minimum_bend_radius_mm", hose.get("minimum_bend_radius", 0.0)),
+        table_minimum_radius = float(hose.get("minimum_bend_radius", 0.0))
+        minimum_radius = max(table_minimum_radius, _number(
+            raw.get("minimum_bend_radius_mm", table_minimum_radius),
             f"PIPE_SEGMENTS[{index}].minimum_bend_radius_mm",
             minimum=0.0,
-        )
+        ))
         total_span = hose_length + 2.0 * sleeve_length
         # Manual edits must retain the requested material layout. Never silently
         # replace an overlong hose with metal or move it away from the user target.
@@ -220,13 +223,13 @@ def build_hose_layout(
         selected_hose_end = hose_end
         radius_report = _hose_radius_report(hose_start, hose_end, arcs, minimum_radius)
         if not radius_report["valid"]:
-            warnings.append({
+            hard_failures.append({
                 "rule": "hose_bend_radius",
                 "index": index,
                 **radius_report,
                 "position_s_mm": chosen_center,
                 "position_ratio": chosen_center / path_length if path_length else None,
-                "action": "generate_anyway",
+                "action": "search_position_or_reject",
             })
 
         if any(max(total_start, other_start) < min(total_end, other_end) - 1e-6 for other_start, other_end in occupied):

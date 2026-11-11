@@ -12,7 +12,7 @@ import numpy as np
 
 from pipe_config import PipeInstance, RunConfig
 from pipe_ui.engineering import (default_hose, refresh_route, edit_route, hose_entry,
-                                 fixed_intervals, parameter_rows, check_pairs, with_specs)
+                                 fixed_intervals, parameter_rows, check_pairs, route_view, with_specs)
 from pipe_ui.geometry import RouteCurve
 from main4 import create_catia_part
 
@@ -56,6 +56,69 @@ class PipeUiTests(unittest.TestCase):
         self.assertEqual(profile["minimum_bend_radius"], 18)
         self.assertEqual(profile["bend_angle_minimum"], 8)
         self.assertTrue(any(row["actual_key"] == "metal_outer_diameter" for row in parameter_rows(edited)))
+
+    def test_max_bend_angle_and_sampling_parameters_are_per_pipe_and_bounded(self):
+        pipe, _ = straight_pipe()
+        config = with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {
+            "bend_angle_maximum": 75,
+            "display_sample_step_mm": 12,
+            "collision_sample_step_mm": 8,
+        }})
+        values = config.pipes[0].engineering_parameters
+        self.assertEqual(values["bend_angle_maximum"], 75)
+        self.assertEqual(values["display_sample_step_mm"], 12)
+        self.assertEqual(values["collision_sample_step_mm"], 8)
+        rows = parameter_rows(config.pipes[0])
+        self.assertTrue(any(row["actual_key"] == "bend_angle_maximum" for row in rows))
+        for key, value in (("bend_angle_maximum", 0), ("bend_angle_maximum", 180), ("display_sample_step_mm", 2),
+                           ("collision_sample_step_mm", 9)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {key: value}})
+
+    def test_radius_overrides_cannot_reduce_saaa_minimums(self):
+        pipe, _ = straight_pipe()
+        for key, value in (("metal_bend_radius_minimum", 14), ("hose_bend_radius_minimum", 49)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "SAAA"):
+                with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {key: value}})
+
+    def test_refresh_replaces_stale_maximum_bend_limit_for_cad_export(self):
+        pipe, route = straight_pipe()
+        configured = with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {"bend_angle_maximum": 120}}).pipes[0]
+        route["physical_max_bend_angle_deg"] = 90.0
+        refreshed = refresh_route(route, configured, hose_entry(route, configured))
+        self.assertEqual(refreshed["physical_max_bend_angle_deg"], 120.0)
+
+    def test_pair_check_keeps_bend_failures_non_exportable_but_preserves_other_warnings(self):
+        pipe, route = straight_pipe()
+        route["constraint_report"]["hard_failures"] = [{"rule": "bend_angle_maximum", "actual_deg": 120, "maximum_deg": 90}]
+        route["exportable"] = True
+        check_pairs([route], RunConfig((pipe,)))
+        self.assertFalse(route["exportable"])
+        route["constraint_report"]["hard_failures"] = [{"rule": "hose_length"}]
+        check_pairs([route], RunConfig((pipe,)))
+        self.assertTrue(route["exportable"])
+
+    def test_display_sampling_is_sparser_than_collision_sampling(self):
+        pipe = PipeInstance.from_dict(dict(pipe_id="A", pipe_spec="metal_9",
+            start=[0, 0, 0], goal=[50, 150, 0], start_dir=[10, 0, 0], goal_dir=[50, 160, 0],
+            required_hangers=[], pipe_segments=[default_hose("metal_9")]))
+        segments = [
+            dict(type="arc", center=[0, 50, 0], radius=50., angle_deg=90.,
+                 start=[0, 0, 0], end=[50, 50, 0]),
+            dict(type="line", start=[50, 50, 0], end=[50, 150, 0]),
+        ]
+        route = {"pipe_id": "A", "name": "A", "segments": segments}
+        entry = {**default_hose("metal_9"), "position_s_mm": 90., "hose_length_mm": 30.}
+        checked = refresh_route(route, pipe, entry)
+        view = route_view(checked, pipe)
+        self.assertLess(len(view["path"]), len(checked["collision_path"]))
+        self.assertEqual(len(checked["collision_path"]), len(RouteCurve(segments).sample(8., 2.)[0]))
+        self.assertEqual(checked["engineered_path"], checked["collision_path"])
+        self.assertEqual(len(view["path"]), len(RouteCurve(segments).sample(8., 4.)[0]))
+        for component in checked["component_segments"]:
+            np.testing.assert_allclose(component["path"][0], component["segments"][0]["start"], atol=1e-10)
+            np.testing.assert_allclose(component["path"][-1], component["segments"][-1]["end"], atol=1e-10)
+            self.assertEqual(len(component["path"]), len(RouteCurve(component["segments"]).sample(8., 2.)[0]))
 
     def test_planning_progress_reports_only_recorded_completions(self):
         from pipe_ui.app import Workbench, write_json
@@ -285,7 +348,10 @@ class PipeUiTests(unittest.TestCase):
         self.assertEqual(row["actual"],"直线段")
         rules={x["rule"] for x in r["constraint_report"]["hard_failures"]}
         self.assertNotIn("bend_radius",rules)
-        self.assertTrue(any(x["rule"]=="hose_bend_radius" for x in r["constraint_report"]["warnings"]))
+        self.assertTrue(any(x["rule"]=="hose_bend_radius" for x in r["constraint_report"]["hard_failures"]))
+        angle_row=next(x for x in parameter_rows(pipe,r) if x["label"]=="最大完整弯曲角度")
+        self.assertAlmostEqual(angle_row["actual"],90)
+        self.assertFalse(r["exportable"])
 
     def test_pair_status_recomputed_after_other_pipe_moves(self):
         a,ra=straight_pipe("A",0);b,rb=straight_pipe("B",3)

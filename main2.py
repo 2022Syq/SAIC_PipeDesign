@@ -1338,14 +1338,14 @@ class DualSectionModel:
         return result
 
 
-def joint_validate_path(model: DualSectionModel, path: np.ndarray) -> dict:
+def joint_validate_path(model: DualSectionModel, path: np.ndarray, *, sample_step: float = SEGMENT_SAMPLE_STEP) -> dict:
     hard_bad_segments = soft_bad_segments = hard_bad_samples = soft_bad_samples = total_samples = 0
     inter_pipe_bad_segments = inter_pipe_bad_samples = 0
     inter_pipe_conflicts = []
     hard_bad_original_segments = hard_bad_original_samples = 0
     hard_components = []
     for a, b in zip(path[:-1], path[1:]):
-        chk = model.segment_check(a, b)
+        chk = model.segment_check(a, b, sample_step=sample_step)
         total_samples += chk["total"]
         hard_bad_segments += int(chk["hard_bad"] > 0)
         soft_bad_segments += int(chk["soft_bad"] > 0)
@@ -1379,7 +1379,7 @@ def joint_validate_path(model: DualSectionModel, path: np.ndarray) -> dict:
     }
 
 
-def hard_conflict_report(model: DualSectionModel, path: np.ndarray) -> dict:
+def hard_conflict_report(model: DualSectionModel, path: np.ndarray, *, sample_step: float = SEGMENT_SAMPLE_STEP) -> dict:
     """Describe hard-boundary segments, including the component names.
 
     ``DualSectionModel.allow_hard`` changes acceptance for one authorized pipe,
@@ -1401,7 +1401,7 @@ def hard_conflict_report(model: DualSectionModel, path: np.ndarray) -> dict:
     conflicts = []
     path = np.asarray(path, dtype=float)
     for index, (a, b) in enumerate(zip(path[:-1], path[1:])):
-        check = report_model.segment_check(a, b)
+        check = report_model.segment_check(a, b, sample_step=sample_step)
         if int(check.get("hard_bad_original", check.get("hard_bad", 0))) <= 0:
             continue
         hit_points = [np.asarray(point, dtype=float) for point in check.get("hard_conflict_points", [])]

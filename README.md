@@ -41,7 +41,8 @@ The workflow has these stages:
 - `JIAOGUAN_HISTORY.md`: 胶管、双夹具和失败原因的合并迭代记录。
 - `doc/项目清理记录.md`: 2026-10-14 与 2026-10-28 的运行产物保留/删除记录。
 - `doc/项目技术说明.md`: 源码、参数、调用链和历史多管路架构说明。
-- `doc/版本与变更记录.md`: `constraint-update`、`feat/JIAOGUAN` 与 `v2.0` 的中文版本说明。
+- `doc/版本与变更记录.md`: `constraint-update`、`feat/JIAOGUAN`、v2.0/v2.1 及后续版本的中文版本说明。
+- `doc/v2.2_工程化真实弯曲建模计划.md`: v2.2 已确认决策、真实圆弧建模目标、执行顺序和验收标准。
 - `doc/v2.0_环境零件约束与插拔式更新计划.md`: v2.0 的需求边界、缓存策略和验证记录。
 - `PROJECT_STATUS_20261105.md`: 近期工作总结、当前入口说明和本地数据边界。
 
@@ -90,23 +91,24 @@ available IDs mirror the SAAA table in
 | `metal_9` | 3003 H14 metal | 9 mm | R15 / R15 | 13.5 / 9 mm |
 | `metal_12` | 3003 H14 metal | 12 mm | R20 / R20 | 18 / 12 mm |
 | `metal_16` | 3003 H14 metal | 16 mm | R25 / R25 | 20 / 16 mm |
-| `metal_19_05` | 3103 H112 metal | 19.05 mm | R27.5 / R28.575 | 25 / 20 mm |
+| `metal_19_05` | 3103 H112 metal | 19.05 mm | R27.5 / R27.5 | 25 / 20 mm |
 | `hose_8DE3` | 8DE3 hose | 15 mm | R50 / R50 | local cover metadata |
 | `hose_11DE3` | 11DE3 hose | 19 mm | R60 / R60 | local cover metadata |
 | `hose_15DE3` | 15DE3 hose | 24 mm | R75 / R75 | local cover metadata |
 
-SAAA radii such as R15 and R20 are **minimum requirements**: the actual
-centerline bend radius may equal or exceed them. For metal pipes the enforced
-minimum is `max(SAAA minimum, 1.5 × outside diameter)`. In `PIPE_SPECS`,
+Under the confirmed v2.2 rules, SAAA radii such as R15 and R20 are treated as
+**minimum requirements**: the actual centerline bend radius may equal or exceed
+them. The table's 1.5D tooling-mark note concerns straight lengths; it does not
+increase bend radii or replace the listed straight-length limits. In `PIPE_SPECS`,
 `minimum_bend_radius` is the hard limit; `recommended_bend_radius` supplies a
 search reference, raised to at least that limit. It is not a fixed result or
 an upper bound. The selected radius must also fit the straight lengths,
 endpoint tangents, hard hangers and clearance constraints.
 
-For turns above 90°, `ENGINEERING_ADAPTIVE_BEND_RADIUS_STEP_MM=1.0` searches
-larger radii within the estimated tangent room, trying larger candidates
-first for each control path. One selected radius is used throughout each route.
-The current `PIPE_03` result uses **R22 with a minimum of R15** (`metal_9`).
+One selected metal radius is used throughout each route. v2.2 limits each
+complete manufacturing bend to 90° by default; engineers can set a per-pipe
+`bend_angle_maximum`. Splitting a circle into several CAD arcs cannot bypass
+that limit. Historical routes with larger bends must be revalidated.
 Read a route's `bend_radius` for its selected radius and
 `requested_bend_radius` for its search reference; `segments[].radius` must
 match the selected radius. The reference value need not match the result.
@@ -140,9 +142,12 @@ hose, so the occupied centreline span is
 `hose_length_mm + 2 * sleeve_length_mm`. With no explicit position the span is
 placed at the route centre. `position_s_mm` or `position_ratio` can provide a
 manual hose centre later. The hose and sleeves follow the already planned route
-geometry; no new arc is fitted from the hose endpoints. The R50 value is
-checked against that existing geometry for a warning only, so a route is still
-generated when the warning is present.
+geometry; no new arc is fitted from the hose endpoints. The R50 minimum is
+checked against the exact arcs in the hose interval. A smaller radius is a
+hard failure and blocks formal CATPart export, including the workbench's
+warning-tolerant export path. Automatic engineering first tries a feasible
+hose position or another route candidate; an unresolved failure remains a
+diagnostic result.
 
 If `hose_length_mm + 2 * sleeve_length_mm` is longer than the route, the local
 layout is disabled and the route is exported as one full aluminium tube. The

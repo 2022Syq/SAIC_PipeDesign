@@ -112,7 +112,11 @@ class RouteCurve:
             right = min(right, float(self.marks[i]))
         return left, right
 
-    def sample(self, step=5.):
+    def sample(self, step=5., arc_step_deg=2.):
+        step = float(step)
+        arc_step_deg = float(arc_step_deg)
+        if not math.isfinite(step) or step <= 0 or not math.isfinite(arc_step_deg) or arc_step_deg <= 0:
+            raise ValueError("曲线采样间距和圆弧角度步长必须为正数")
         values = [0.]
         for i, piece in enumerate(self.pieces):
             count = max(1, int(math.ceil(piece.length/step)))
@@ -121,7 +125,7 @@ class RouteCurve:
             if piece.kind == "line" and i in (0,len(self.pieces)-1):
                 count = 1
             if piece.kind == "arc":
-                count = max(count, int(math.ceil(math.degrees(piece.angle)/2.)))
+                count = max(count, int(math.ceil(math.degrees(piece.angle)/arc_step_deg)))
             local = np.linspace(0, piece.length, count+1)
             if piece.kind == "spline":
                 local = piece.marks
@@ -136,8 +140,8 @@ class RouteCurve:
                 segments.append(piece.clipped(a-self.marks[i], b-self.marks[i]))
         return segments
 
-    def display(self):
-        path, stations = self.sample()
+    def display(self, step=5., arc_step_deg=2.):
+        path, stations = self.sample(step, arc_step_deg)
         return {"path": path.tolist(), "stations": stations.tolist(),
                 "editLimits": list(self.limits()),
                 "editGeometry": [{"startStation": float(self.marks[i]), "length": p.length,

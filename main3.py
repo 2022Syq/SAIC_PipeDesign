@@ -100,6 +100,7 @@ def _hose_local_clearance_report(
     layout: dict,
     collision_model: DualSectionModel | None,
     core_radius: float,
+    engineered_segments: list[dict] | None = None,
 ) -> dict:
     """Check only local hose/sleeve intervals against the core free space.
 
@@ -119,18 +120,22 @@ def _hose_local_clearance_report(
         end_s = float(component.get("end_s", start_s))
         sample_count = max(3, int(math.ceil(max(0.0, end_s - start_s) / 5.0)) + 1)
         sample_s = np.linspace(start_s, end_s, sample_count)
+        local_path = (
+            sample_engineered_segments(clip_engineered_segments(engineered_segments, start_s, end_s), step=5.0, arc_step_deg=2.0)
+            if engineered_segments else
+            np.asarray([_path_point_at_distance(path, cumulative, value) for value in sample_s])
+        )
         required_extra = max(0.0, float(component.get("outer_radius", core_radius)) - float(core_radius))
         margins = [
-            _section_boundary_distance(collision_model, _path_point_at_distance(path, cumulative, value))
+            _section_boundary_distance(collision_model, point)
             - required_extra
-            for value in sample_s
+            for point in local_path
         ]
         # The local larger components must also clear already reserved pipes;
         # static obstacle sections alone cannot detect hose-to-hose overlap.
         from route_clearance import check_route_clearance
-        local_path = sampled_path_slice(path, start_s, end_s).tolist()
         pipe_reports = [check_route_clearance(
-            local_path, float(component.get('outer_radius', core_radius)),
+            local_path.tolist(), float(component.get('outer_radius', core_radius)),
             reserved['path'], reserved['radius'], collision_model.required_clearance,
         ) for reserved in collision_model.reserved_routes]
         margins.extend(item['minimum_clearance'] - item['required_clearance'] for item in pipe_reports)
@@ -160,7 +165,8 @@ def _build_hose_layout_for_route(
     collision_model: DualSectionModel | None,
 ) -> dict:
     """Build a local hose layout and slide it if the default center is tight."""
-    length = path_length(sampled_path)
+    # Material stations use the exact centerline arc length, never chord length.
+    length = sum(engineered_segment_length(segment) for segment in engineered_segments)
     defaults = {
         "default_hose_length_options_mm": tuple(getattr(settings, "HOSE_LENGTH_OPTIONS_MM", (30.0, 75.0))),
         "default_hose_length_mm": float(getattr(settings, "DEFAULT_HOSE_LENGTH_MM", 30.0)),
@@ -178,7 +184,17 @@ def _build_hose_layout_for_route(
         for key, value_key in (("material", "hose_material"), ("outer_diameter", "hose_outer_diameter"),
                                ("wall_thickness", "hose_wall_thickness"), ("minimum_bend_radius", "hose_bend_radius_minimum")):
             if value_key in overrides:
-                effective_specs[cover_spec][key] = overrides[value_key]
+                if key == "minimum_bend_radius":
+                    effective_specs[cover_spec][key] = max(
+                        float(effective_specs[cover_spec].get(key, 0.0)), float(overrides[value_key])
+                    )
+                else:
+                    effective_specs[cover_spec][key] = overrides[value_key]
+        if entries and "minimum_bend_radius_mm" in entries[0]:
+            entries[0]["minimum_bend_radius_mm"] = max(
+                float(effective_specs[cover_spec].get("minimum_bend_radius", 0.0)),
+                float(entries[0]["minimum_bend_radius_mm"]),
+            )
 
     def build_at(center_s: float | None = None) -> dict:
         configured = [dict(item) for item in entries]
@@ -198,6 +214,7 @@ def _build_hose_layout_for_route(
             layout,
             collision_model,
             float(params.get("pipe_radius", 0.0)),
+            engineered_segments,
         )
         layout["local_clearance"] = local
         if not local["valid"]:
@@ -214,11 +231,10 @@ def _build_hose_layout_for_route(
     initial = build_at()
     if (
         not initial.get("enabled")
-        or collision_model is None
         or len(entries) != 1
         or entries[0].get("position_s_mm") is not None
         or entries[0].get("position_ratio") is not None
-        or initial.get("local_clearance", {}).get("valid", True)
+        or (initial.get("valid") and initial.get("local_clearance", {}).get("valid", True))
     ):
         return initial
 
@@ -232,17 +248,28 @@ def _build_hose_layout_for_route(
     centers = np.arange(half_span, length - half_span + 1e-6, step)
     centers = np.unique(np.append(centers, length / 2.0))
     candidates = [(float(center), build_at(float(center))) for center in centers]
-    best_center, best_layout = max(
-        candidates,
-        key=lambda value: float(value[1]["local_clearance"]["minimum_margin_mm"]),
-    )
+    def layout_score(value):
+        _center, layout = value
+        hose_radius_failures = [
+            item for item in layout.get("hard_failures", [])
+            if item.get("rule") == "hose_bend_radius"
+        ]
+        radius_margin = min((
+            float(item.get("minimum_actual_radius_mm", 0.0)) - float(item.get("minimum_mm", 0.0))
+            for item in hose_radius_failures
+        ), default=float("inf"))
+        margin = layout.get("local_clearance", {}).get("minimum_margin_mm")
+        local_margin = float(margin) if margin is not None else float("inf")
+        return (int(bool(layout.get("valid"))), -len(layout.get("hard_failures", [])), radius_margin, local_margin)
+
+    best_center, best_layout = max(candidates, key=layout_score)
     requested_center = length / 2.0
     if abs(best_center - requested_center) > 1e-6:
         best_layout.setdefault("warnings", []).append({
             "rule": "hose_position_auto_shifted",
             "requested_center_s_mm": requested_center,
             "selected_center_s_mm": best_center,
-            "action": "shifted_for_local_clearance",
+            "action": "shifted_for_bend_radius_and_clearance",
         })
         for component in best_layout.get("components", []):
             if component.get("position_mode") == "manual_s":
@@ -266,6 +293,7 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
     spec = dict(specs[spec_id])
     if spec.get("kind") != "metal":
         raise ValueError("ACTIVE_PIPE_SPEC must identify the continuous metal core")
+    source_pipe_segments = list(getattr(settings, "PIPE_SEGMENTS", []) if pipe_segments is None else pipe_segments)
     if pipe_segments is None:
         spec_ids = sorted(getattr(settings, "selected_pipe_spec_ids", lambda: {spec_id})())
     else:
@@ -280,16 +308,39 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
         spec_ids = sorted(spec_ids)
     # 当前运行按一个主动金属规格工程化；局部胶管规格由 hose_layout
     # 应用到对应的中心线区间，中心线路径仍按连续金属芯规划。
-    # SAAA 半径是最低要求。recommended 仅作搜索参考，并提升到硬下限；
+    # SAAA 金属半径是最低要求。工程师可提高此下限，但不能低于规格表值。
     # preferred 不限制最终半径上限，大转角搜索可以选用更大的统一半径。
-    preferred = max(float(overrides.get("metal_bend_radius_recommended", spec.get("recommended_bend_radius", 0.0))),
-                    float(overrides.get("metal_bend_radius_minimum", spec.get("minimum_bend_radius", 0.0))))
-    hard_min = float(overrides.get("metal_bend_radius_minimum", spec.get("minimum_bend_radius", preferred)))
-    cover_ids = [
-        str(segment.get("cover_spec"))
-        for segment in (getattr(settings, "PIPE_SEGMENTS", []) if pipe_segments is None else pipe_segments)
-        if segment.get("cover_spec")
-    ]
+    spec_radius_min = float(spec.get("minimum_bend_radius", 0.0))
+    hard_min = max(spec_radius_min, float(overrides.get("metal_bend_radius_minimum", spec_radius_min)))
+    preferred = max(float(overrides.get("metal_bend_radius_recommended", spec.get("recommended_bend_radius", 0.0))), hard_min)
+    spec_straight_min = float(spec.get("straight_minimum") or 0.0)
+    straight_minimum = max(spec_straight_min, float(overrides.get("straight_minimum", spec_straight_min)))
+    straight_recommended = max(
+        straight_minimum,
+        float(overrides.get("straight_recommended", spec.get("straight_recommended") or 0.0)),
+    )
+    bend_angle_maximum = float(overrides.get(
+        "bend_angle_maximum",
+        getattr(settings, "ENGINEERING_PHYSICAL_MAX_BEND_ANGLE_DEG", 90.0),
+    ))
+    if not math.isfinite(bend_angle_maximum) or not 0.0 < bend_angle_maximum < 180.0:
+        raise ValueError("bend_angle_maximum must be greater than 0 and less than 180 degrees")
+    normalized_segments = []
+    for index, raw_segment in enumerate(source_pipe_segments):
+        segment = dict(raw_segment)
+        cover_spec = str(segment.get("cover_spec", ""))
+        if cover_spec in specs and specs[cover_spec].get("kind") == "hose":
+            table_min = float(specs[cover_spec].get("minimum_bend_radius", 0.0))
+            requested_min = float(segment.get("minimum_bend_radius_mm", table_min))
+            if index == 0 and "hose_bend_radius_minimum" in overrides:
+                requested_min = float(overrides["hose_bend_radius_minimum"])
+            if requested_min + 1e-6 < table_min:
+                raise ValueError(
+                    f"hose_bend_radius_minimum for {cover_spec} cannot be below SAAA minimum {table_min:g} mm"
+                )
+            segment["minimum_bend_radius_mm"] = max(table_min, requested_min)
+        normalized_segments.append(segment)
+    cover_ids = [str(segment.get("cover_spec")) for segment in normalized_segments if segment.get("cover_spec")]
     return {
         "active_spec": spec_id,
         "core_spec": spec_id,
@@ -304,10 +355,11 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
             else getattr(settings, "ROUTE_MAX_ENVELOPE_RADIUS", float(spec["outer_diameter"]) / 2.0)
         ),
         "core_outer_radius": float(overrides.get("metal_outer_diameter", spec["outer_diameter"])) / 2.0,
-        "straight_recommended": overrides.get("straight_recommended", spec.get("straight_recommended")),
-        "straight_minimum": overrides.get("straight_minimum", spec.get("straight_minimum")),
+        "straight_recommended": straight_recommended or None,
+        "straight_minimum": straight_minimum or None,
         "bend_angle_recommended": float(overrides.get("bend_angle_recommended", getattr(settings, "BEND_ANGLE_RECOMMENDED_DEG", 10.0))),
         "bend_angle_minimum": float(overrides.get("bend_angle_minimum", getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0))),
+        "bend_angle_maximum": bend_angle_maximum,
         "weld_spacing_recommended": float(overrides.get("weld_spacing_recommended", getattr(settings, "WELD_SPACING_RECOMMENDED", 30.0))),
         "weld_spacing_minimum": float(overrides.get("weld_spacing_minimum", getattr(settings, "WELD_SPACING_MINIMUM", 25.0))),
         "valve_straight_recommended": float(overrides.get("valve_straight_recommended", getattr(settings, "VALVE_STRAIGHT_RECOMMENDED", 25.0))),
@@ -315,7 +367,7 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
         "sleeve_axis_clearance_recommended": float(overrides.get("sleeve_axis_clearance_recommended", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_RECOMMENDED", 80.0))),
         "sleeve_axis_clearance_minimum": float(overrides.get("sleeve_axis_clearance_minimum", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.0))),
         "spec_ids": spec_ids,
-        "pipe_segments": list(getattr(settings, "PIPE_SEGMENTS", []) if pipe_segments is None else pipe_segments),
+        "pipe_segments": normalized_segments,
     }
 
 
@@ -452,8 +504,12 @@ def validate_route_constraints(
     # 验收真实成形弯角，不能以控制点已简化代替验收；同圆分弧仍是一个弯。
     grouped_bends = [(group, physical_bends(group)) for group in groups]
     bends = [bend for _, items in grouped_bends for bend in items]
+    route_bends = physical_bends(engineered.get("segments", []))
     minimum_bend_angle = float(profile.get("bend_angle_minimum", getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
     recommended_bend_angle = float(profile.get("bend_angle_recommended", getattr(settings, "BEND_ANGLE_RECOMMENDED_DEG", 10.0)))
+    maximum_bend_angle = float(profile.get(
+        "bend_angle_maximum", getattr(settings, "ENGINEERING_PHYSICAL_MAX_BEND_ANGLE_DEG", 90.0)
+    ))
     for index, bend in enumerate(bends):
         if bend["angle_deg"] + 1e-6 < minimum_bend_angle:
             hard_failures.append({"rule": "bend_angle", "bend_index": index,
@@ -461,6 +517,12 @@ def validate_route_constraints(
         elif bend["angle_deg"] + 1e-6 < recommended_bend_angle:
             warnings.append({"rule": "bend_angle", "bend_index": index,
                              "actual_deg": bend["angle_deg"], "recommended_deg": recommended_bend_angle})
+    # Maximum is a full-route manufacturing limit. Keep its basis on the source
+    # centerline so a material/component clip cannot split one bend into two.
+    for index, bend in enumerate(route_bends):
+        if bend["angle_deg"] > maximum_bend_angle + 1e-6:
+            hard_failures.append({"rule": "bend_angle_maximum", "bend_index": index,
+                                  "actual_deg": bend["angle_deg"], "maximum_deg": maximum_bend_angle})
     for group, left, right in ((group, left, right) for group, items in grouped_bends for left, right in zip(items[:-1], items[1:])):
         line_length = sum(
             dist(middle["start"], middle["end"])
@@ -543,10 +605,16 @@ def validate_route_constraints(
         recommended_clearance = float(profile.get("sleeve_axis_clearance_recommended", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_RECOMMENDED", 80.0)))
         minimum_clearance = float(profile.get("sleeve_axis_clearance_minimum", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.0)))
         lo_s, hi_s = sorted([float(start_s), float(end_s)])
-        path_s = cumulative_lengths(path)
-        for index, point in enumerate(path):
-            if not lo_s - 1e-6 <= path_s[index] <= hi_s + 1e-6:
-                continue
+        if engineered.get("segments") and sleeve.get("start_s") is not None and sleeve.get("end_s") is not None:
+            # Sleeve stations are measured on exact line/arc geometry, so its
+            # axis clearance must use those same material boundary points.
+            sleeve_path = sample_engineered_segments(
+                clip_engineered_segments(engineered["segments"], lo_s, hi_s), step=5.0, arc_step_deg=2.0,
+            )
+        else:
+            path_s = cumulative_lengths(path)
+            sleeve_path = path[(path_s >= lo_s - 1e-6) & (path_s <= hi_s + 1e-6)]
+        for point in sleeve_path:
             best = float("inf")
             best_name = None
             x_index = int(np.argmin(np.abs(collision_model.x_values - float(point[0]))))
@@ -577,6 +645,8 @@ def validate_route_constraints(
         "minimum_arc_radius": minimum_radius,
         "minimum_bend_angle_deg": minimum_bend_angle,
         "minimum_actual_bend_angle_deg": min((bend["angle_deg"] for bend in bends), default=None),
+        "maximum_bend_angle_deg": maximum_bend_angle,
+        "maximum_actual_bend_angle_deg": max((bend["angle_deg"] for bend in route_bends), default=None),
         "aluminum_sleeve_axis_clearance_recommended": float(getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_RECOMMENDED", 80.0)),
         "aluminum_sleeve_axis_clearance_minimum": float(getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.0)),
         "aluminum_sleeve_axis_clearance_actual": min(sleeve_axis_distances, default=None),
@@ -1224,6 +1294,9 @@ def _endpoint_transition_variants(
     goal_direction,
     protected_points,
     minimum_straight_mm: float,
+    *,
+    repair_large_turns: bool = False,
+    maximum_turn_deg: float = 90.0,
 ) -> list[np.ndarray]:
     """Return controls with short endpoint connector points removed.
 
@@ -1240,6 +1313,43 @@ def _endpoint_transition_variants(
 
     def is_protected(point) -> bool:
         return any(dist(point, item) <= 1e-6 for item in protected)
+
+    if repair_large_turns:
+        # A connector behind the outgoing endpoint tangent needs two distinct
+        # bends with a straight between them. Merely splitting its circular
+        # fillet cannot satisfy the complete-bend angle cap. Try this bounded
+        # local recovery only after every existing transition has failed.
+        recovered = []
+        for reverse, direction in ((False, start_direction), (True, -np.asarray(goal_direction))):
+            points = original[::-1] if reverse else original
+            if len(points) < 4 or not any(
+                turn_angle_degrees(*points[index - 1:index + 2]) > maximum_turn_deg + 1e-6
+                for index in (1, 2)
+            ):
+                continue
+            axis = norm(np.asarray(direction, dtype=float))
+            if np.linalg.norm(axis) < 1e-9:
+                continue
+            for target_index in range(2, min(5, len(points) - 1)):
+                if any(is_protected(point) for point in points[1:target_index]):
+                    break
+                for extension in (0.0, 10.0, 20.0):
+                    distance = max(dist(points[0], points[1]) + extension,
+                                   radius + minimum_straight_mm)
+                    anchor = points[0] + axis * distance
+                    delta = points[target_index] - anchor
+                    axial = float(np.dot(delta, axis))
+                    lateral = delta - axial * axis
+                    width = float(np.linalg.norm(lateral))
+                    if axial >= 0.0 or width < 2.0 * radius + minimum_straight_mm:
+                        continue
+                    for fraction in (0.4, 0.6, 0.8):
+                        middle = anchor + fraction * lateral
+                        candidate = np.vstack([points[0], anchor, middle, points[target_index:]])
+                        recovered.append(candidate[::-1].copy() if reverse else candidate)
+        # The normal arc builder and all geometry/constraint/clearance checks
+        # still apply, including when the configured cap is below 90 degrees.
+        return recovered
 
     def corner_needs_trim(points: np.ndarray, index: int) -> bool:
         if index <= 0 or index >= len(points) - 1:
@@ -1409,6 +1519,8 @@ def build_line_arc_route(
     turn_count = 0
     reduced_count = 0
     max_turn = 0.0
+    # A route's included angle is supplementary to the physical change in
+    # direction. The engineer passes 180 - its configured physical bend cap.
     required_corner_angle = max(0.0, min(180.0, float(min_corner_angle_deg)))
     min_corner_angle = 180.0
     corner_angle_violations = []
@@ -1418,15 +1530,13 @@ def build_line_arc_route(
         min_corner_angle = min(min_corner_angle, included_angle)
         protected = any(dist(guide[i], point) <= 1e-6 for point in (protected_points or []))
         physical_turn = turn_angle_degrees(guide[i - 1], guide[i], guide[i + 1])
-        # ``included_angle`` is the supplementary interior angle.  A physical
-        # turn above 90 degrees is an intentional large bend, not a sharp
-        # corner, when its circular fillet and clearance checks pass.
-        large_turn_allowed = physical_turn > float(allow_large_turn_after_deg)
-        if not protected and included_angle + 1e-6 < required_corner_angle and not large_turn_allowed:
+        # Do not allow a large-turn exception to bypass the physical maximum.
+        if not protected and included_angle + 1e-6 < required_corner_angle:
             corner_angle_violations.append({
                 "index": int(i),
                 "angle_deg": float(included_angle),
                 "required_deg": float(required_corner_angle),
+                "physical_turn_deg": float(physical_turn),
                 "point": guide[i].tolist(),
             })
 
@@ -1655,6 +1765,10 @@ def _arc_point(segment: dict, fraction: float) -> np.ndarray:
     fraction = min(max(float(fraction), 0.0), 1.0)
     start = np.asarray(segment["start"], dtype=float)
     end = np.asarray(segment["end"], dtype=float)
+    if fraction <= 1e-9:
+        return start
+    if fraction >= 1.0 - 1e-9:
+        return end
     center = np.asarray(segment["center"], dtype=float)
     radius = float(segment["radius"])
     e1 = norm(start - center)
@@ -1665,8 +1779,6 @@ def _arc_point(segment: dict, fraction: float) -> np.ndarray:
     tangent = norm(np.cross(normal, e1))
     angle = math.radians(abs(float(segment["angle_deg"])))
     point = center + radius * (math.cos(angle * fraction) * e1 + math.sin(angle * fraction) * tangent)
-    if fraction >= 1.0 - 1e-9:
-        return end
     return point
 
 
@@ -1676,8 +1788,8 @@ def _clip_engineered_segment(segment: dict, fraction_start: float, fraction_end:
     if segment.get("type") == "line":
         a = np.asarray(segment["start"], dtype=float)
         b = np.asarray(segment["end"], dtype=float)
-        start = a + (b - a) * float(fraction_start)
-        end = a + (b - a) * float(fraction_end)
+        start = a if fraction_start <= 1e-9 else a + (b - a) * float(fraction_start)
+        end = b if fraction_end >= 1.0 - 1e-9 else a + (b - a) * float(fraction_end)
         return {"type": "line", "start": start.tolist(), "end": end.tolist()}
     if segment.get("type") == "arc":
         start = _arc_point(segment, fraction_start)
@@ -1729,6 +1841,28 @@ def path_point_at_s(path: np.ndarray, distance_s: float) -> np.ndarray:
     return points[index] + ratio * (points[index + 1] - points[index])
 
 
+def sample_engineered_segments(segments: list[dict], step: float = 8.0, arc_step_deg: float = 4.0) -> np.ndarray:
+    """Sample exact line/arc geometry, retaining every true segment endpoint."""
+    points = []
+    for segment in segments:
+        length = engineered_segment_length(segment)
+        count = max(1, int(math.ceil(length / step)))
+        if segment["type"] == "arc":
+            count = max(count, int(math.ceil(abs(float(segment["angle_deg"])) / arc_step_deg)))
+        if not points:
+            points.append(np.asarray(segment["start"], dtype=float))
+        for index in range(1, count + 1):
+            fraction = index / count
+            if segment["type"] == "arc":
+                point = _arc_point(segment, fraction)
+            else:
+                point = (np.asarray(segment["end"], dtype=float) if index == count else
+                         np.asarray(segment["start"], dtype=float) + fraction * (
+                             np.asarray(segment["end"], dtype=float) - np.asarray(segment["start"], dtype=float)))
+            points.append(point)
+    return np.asarray(points, dtype=float)
+
+
 def sampled_path_slice(path: np.ndarray, start_s: float, end_s: float) -> np.ndarray:
     """Return a sampled-path slice with exact boundary points."""
     points = np.asarray(path, dtype=float)
@@ -1745,22 +1879,26 @@ def sampled_path_slice(path: np.ndarray, start_s: float, end_s: float) -> np.nda
     return result if len(result) >= 2 else np.vstack([result, result])
 
 
-def build_component_geometry(sampled: np.ndarray, engineered_segments: list[dict], layout: dict, ring_count: int) -> list[dict]:
+def build_component_geometry(sampled: np.ndarray, engineered_segments: list[dict], layout: dict, ring_count: int,
+                             *, sample_step: float = 8.0) -> list[dict]:
     """Create material-specific meshes and CATIA-ready clipped segments."""
     result = []
-    total = float(cumulative_lengths(sampled)[-1]) if len(sampled) else 0.0
+    total = sum(engineered_segment_length(segment) for segment in engineered_segments)
     for component in layout.get("components", []):
         start_s = max(0.0, min(float(component["start_s"]), total))
         end_s = max(start_s, min(float(component["end_s"]), total))
-        local_path = sampled_path_slice(sampled, start_s, end_s)
+        segments = clip_engineered_segments(engineered_segments, start_s, end_s)
+        local_path = sample_engineered_segments(segments, step=sample_step, arc_step_deg=2.0)
         kind = str(component["kind"])
         result.append({
             **component,
             "start_s": start_s,
             "end_s": end_s,
+            "length_mm": end_s - start_s,
             "color": COMPONENT_COLORS[kind],
+            "path": local_path.tolist(),
             "mesh": tube_mesh(local_path, float(component["outer_radius"]), ring_count),
-            "segments": clip_engineered_segments(engineered_segments, start_s, end_s),
+            "segments": segments,
         })
     return result
 
@@ -1775,6 +1913,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     ]
     hard_names = list(params.get("hard_waypoint_names", source_route.get("hard_waypoint_names", [])))
     constraint_profile = params.get("constraint_profile") or active_constraint_profile()
+    collision_sample_step = float(params.get("collision_sample_step_mm", 8.0))
+    if not math.isfinite(collision_sample_step) or not 2.0 <= collision_sample_step <= 8.0:
+        raise ValueError("collision_sample_step_mm must be between 2 and 8 mm")
     route_start = np.asarray(params.get("start", settings.START), dtype=float)
     route_goal = np.asarray(params.get("goal", settings.GOAL), dtype=float)
     route_start_dir = np.asarray(
@@ -1920,7 +2061,10 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     used_hose_layout = None
     radius_search = []
     radius_candidates = []
-    for control_candidate in control_options:
+    # Preserve existing successful geometry: exhaust the original candidate
+    # order and radii before considering any additional endpoint dogleg.
+    control_search = [(control, recovery) for recovery in (False, True) for control in control_options]
+    for control_candidate, repair_large_turns in control_search:
         radius_values = list(radii)
         adaptive = _adaptive_radius_candidates(
             control_candidate,
@@ -1945,13 +2089,15 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                 route_goal_dir - route_goal,
                 hard_points,
                 float(params.get("fillet_min_straight_mm", 5.0)),
+                repair_large_turns=repair_large_turns,
+                maximum_turn_deg=constraint_profile["bend_angle_maximum"],
             )
             for transition_control in transition_controls:
                 try:
                     candidate = build_line_arc_route(
                         transition_control,
                         radius,
-                        params["max_bend_angle_deg"],
+                        params.get("arc_segment_max_angle_deg", params["max_bend_angle_deg"]),
                         params["arc_sample_angle_deg"],
                         params["min_corner_angle_deg"],
                         protected_points=hard_points,
@@ -1961,9 +2107,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                         minimum_straight_mm=float(
                             params.get("fillet_min_straight_mm", 5.0)
                         ),
-                        allow_large_turn_after_deg=float(
-                            params.get("allow_large_turn_after_deg", 90.0)
-                        ),
+                        allow_large_turn_after_deg=float(params.get(
+                            "physical_max_bend_angle_deg", constraint_profile["bend_angle_maximum"]
+                        )),
                         protected_tangent_directions=params.get(
                             "hard_waypoint_tangent_directions"
                         ),
@@ -1976,8 +2122,12 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     # complete candidate. Try another global radius or the
                     # endpoint-transition variant; never mix radii.
                     continue
+                if not candidate["corner_angle_valid"] or not candidate["protected_waypoint_geometry"]["valid"]:
+                    continue
                 collision_report = (
-                    joint_validate_path(collision_model, candidate["sampled_path"])
+                    joint_validate_path(
+                        collision_model, candidate["sampled_path"], sample_step=collision_sample_step
+                    )
                     if collision_model is not None else None
                 )
                 clearance_ok = collision_report is None or (
@@ -2019,6 +2169,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         raise RuntimeError(
             f"{route_name}: no clearance-safe arc reconstruction exists with "
             f"main_turn_count<={max_turn_count}, radius>={minimum_radius:.1f} mm, "
+            f"physical_bend_angle<={constraint_profile['bend_angle_maximum']:.1f} deg, "
             f"corner_angle>={params['min_corner_angle_deg']:.1f} deg, "
             f"bend_angle>={float(getattr(settings, 'BEND_ANGLE_MINIMUM_DEG', 5.0)):.1f} deg, "
             "manufacturing spacing, and continuous endpoint-aligned geometry"
@@ -2026,6 +2177,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     control = used_control
     control_before_s_bend = used_control
     sampled = engineered["sampled_path"]
+    exact_length = sum(engineered_segment_length(segment) for segment in engineered["segments"])
     if used_hose_layout is None:
         used_hose_layout = _build_hose_layout_for_route(
             sampled,
@@ -2043,12 +2195,13 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                 "kind": "aluminum",
                 "spec_id": constraint_profile["core_spec"],
                 "start_s": 0.0,
-                "end_s": path_length(sampled),
+                "end_s": exact_length,
                 "outer_radius": constraint_profile["core_outer_radius"],
-                "length_mm": path_length(sampled),
+                "length_mm": exact_length,
             }]
         },
         params["tube_segments"],
+        sample_step=collision_sample_step,
     )
     tube = component_geometry[0]["mesh"] if len(component_geometry) == 1 else tube_mesh(
         sampled,
@@ -2064,7 +2217,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     if not hard_report["all_within_tolerance"]:
         raise RuntimeError(f"{route_name}: engineered route does not pass every required guardian")
     hard_conflicts = (
-        hard_conflict_report(collision_model, sampled)
+        hard_conflict_report(collision_model, sampled, sample_step=collision_sample_step)
         if collision_model is not None else
         {"count": 0, "components": [], "segments": [], "allowed": False}
     )
@@ -2086,7 +2239,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         "core_outer_radius": constraint_profile["core_outer_radius"],
         "route_max_envelope_radius": float(params.get("pipe_radius", constraint_profile["envelope_radius"])),
         "pipe_segments": constraint_profile["pipe_segments"],
-        "max_bend_angle_deg": params["max_bend_angle_deg"],
+        "max_bend_angle_deg": params.get("arc_segment_max_angle_deg", params["max_bend_angle_deg"]),
+        "arc_segment_max_angle_deg": params.get("arc_segment_max_angle_deg", params["max_bend_angle_deg"]),
+        "physical_max_bend_angle_deg": constraint_profile["bend_angle_maximum"],
         "arc_sample_angle_deg": params["arc_sample_angle_deg"],
         "max_turn_count": int(max_turn_count),
         "simplify_tolerance": params["simplify_tolerance"],
@@ -2104,10 +2259,12 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         "s_bend_removed_points": int(s_bend_removed),
         "wiggle_removed_points": int(wiggle_removed),
         "engineered_path": sampled.tolist(),
+        "collision_path": sampled.tolist(),
+        "collision_sample_step_mm": collision_sample_step,
         "segments": engineered["segments"],
         "tube_mesh": tube,
         "guide_length": path_length(guide),
-        "engineered_length": path_length(sampled),
+        "engineered_length": exact_length,
         "arc_count": engineered["arc_count"],
         "turn_count": engineered["turn_count"],
         "main_turn_count": int(engineered["turn_count"]),
@@ -2178,6 +2335,11 @@ def make_engineering_params(pipe=None, collision_model=None) -> dict:
     )
     if radius is None:
         radius = profile["envelope_radius"]
+    arc_segment_max_angle = float(getattr(
+        settings,
+        "ENGINEERING_ARC_SEGMENT_MAX_ANGLE_DEG",
+        getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 90.0),
+    ))
     required_hangers = value("required_hangers", ())
     hard_waypoints = []
     hard_waypoint_names = []
@@ -2213,9 +2375,12 @@ def make_engineering_params(pipe=None, collision_model=None) -> dict:
     return {
         "constraint_profile": profile,
         "engineering_parameters": dict(value("engineering_parameters", {}) or {}),
+        "collision_sample_step_mm": float((value("engineering_parameters", {}) or {}).get("collision_sample_step_mm", 8.0)),
         "bend_radius": profile["preferred_bend_radius"],
-        "max_bend_angle_deg": float(getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 45.0)),
-        "min_corner_angle_deg": float(getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 90.0)),
+        "max_bend_angle_deg": arc_segment_max_angle,
+        "arc_segment_max_angle_deg": arc_segment_max_angle,
+        "physical_max_bend_angle_deg": profile["bend_angle_maximum"],
+        "min_corner_angle_deg": 180.0 - profile["bend_angle_maximum"],
         "arc_sample_angle_deg": float(getattr(settings, "ENGINEERING_ARC_SAMPLE_ANGLE_DEG", 4.0)),
         "max_turn_count": int(getattr(settings, "ENGINEERING_MAX_TURN_COUNT", 4)),
         "min_bend_radius": profile["minimum_bend_radius"],
@@ -2772,11 +2937,18 @@ def main() -> None:
         section_polygons(planning_space, "y", extra_clearance=validation_extra),
     )
     constraint_profile = active_constraint_profile()
+    arc_segment_max_angle = float(getattr(
+        settings,
+        "ENGINEERING_ARC_SEGMENT_MAX_ANGLE_DEG",
+        getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 90.0),
+    ))
     params = {
         "constraint_profile": constraint_profile,
         "bend_radius": constraint_profile["preferred_bend_radius"],
-        "max_bend_angle_deg": float(getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 45.0)),
-        "min_corner_angle_deg": float(getattr(settings, "ENGINEERING_MAX_BEND_ANGLE_DEG", 90.0)),
+        "max_bend_angle_deg": arc_segment_max_angle,
+        "arc_segment_max_angle_deg": arc_segment_max_angle,
+        "physical_max_bend_angle_deg": constraint_profile["bend_angle_maximum"],
+        "min_corner_angle_deg": 180.0 - constraint_profile["bend_angle_maximum"],
         "arc_sample_angle_deg": float(getattr(settings, "ENGINEERING_ARC_SAMPLE_ANGLE_DEG", 4.0)),
         "max_turn_count": int(getattr(settings, "ENGINEERING_MAX_TURN_COUNT", 4)),
         "min_bend_radius": constraint_profile["minimum_bend_radius"],

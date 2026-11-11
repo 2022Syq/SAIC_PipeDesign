@@ -288,21 +288,38 @@ def check_pipe_clearance(
 
 
 def component_paths(route: Any, core_radius: float) -> list[dict]:
-    """Split the sampled centerline at material boundaries without expanding metal intervals."""
-    points = np.asarray(_path_value(route), dtype=float)
+    """Use each component's exact-boundary path for its local pipe envelope.
+
+    New routes carry paths sampled from the clipped line/arc geometry. Older
+    line/arc components can regenerate that path; only legacy sample-only
+    results use cumulative chord distances to find their material intervals.
+    """
     components = route.get('component_segments', []) if isinstance(route, Mapping) else []
     if not components:
+        points = np.asarray(_path_value(route), dtype=float)
         return [{'path': points.tolist(), 'radius': core_radius, 'kind': 'aluminum'}]
-    lengths = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
-    def point_at(s):
-        return [float(np.interp(s, lengths, points[:, axis])) for axis in range(3)]
     result = []
+    points = lengths = None
     for item in components:
         lo, hi = float(item['start_s']), float(item['end_s'])
         if hi <= lo:
             continue
-        interior = points[(lengths > lo) & (lengths < hi)].tolist()
-        result.append({'path': [point_at(lo), *interior, point_at(hi)],
+        path = item.get('path')
+        if path is None and item.get('segments'):
+            from main3 import sample_engineered_segments
+            path = sample_engineered_segments(
+                item['segments'], step=float(route.get('collision_sample_step_mm', 8.0)),
+                arc_step_deg=2.0,
+            ).tolist()
+        if path is None:
+            if points is None:
+                points = np.asarray(_path_value(route), dtype=float)
+                lengths = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))]
+            def point_at(s):
+                return [float(np.interp(s, lengths, points[:, axis])) for axis in range(3)]
+            interior = points[(lengths > lo) & (lengths < hi)].tolist()
+            path = [point_at(lo), *interior, point_at(hi)]
+        result.append({'path': path,
                        'radius': float(item['outer_radius']), 'kind': item['kind']})
     return result
 

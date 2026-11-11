@@ -303,7 +303,7 @@ function renderParameters(){
     if(!key||state.stage==="edit")td.textContent=item[target]==null?(target==="actual"?"未提供":"—"):fmt(item[target],item.unit);
     else{
       const input=document.createElement("input");input.className="parameter-input";input.type=item.input_type||"number";input.value=item[target]==null?"":String(item[target]);input.setAttribute("aria-label",`${item.label} ${target==="actual"?"实际/选定":target==="recommended"?"推荐":"极限"}`);input.title=item.source;input.disabled=busy;
-      if(input.type==="number"){input.step=item.unit==="°"?"0.1":"0.01";input.min="0";}
+      if(input.type==="number"){input.step=item.unit==="°"?"0.1":"0.01";input.min=String(item.input_min??0);if(item.input_max!=null)input.max=String(item.input_max);}
       input.addEventListener("change",()=>{const raw=input.value.trim(),next=input.type==="number"?(raw===""?null:Number(raw)):raw; if(input.type==="number"&&raw!==""&&!Number.isFinite(next))return; edits[key]=next;item[target]=next;pipe.edits=edits;renderParameters();renderControls();});
       td.append(input);
     }
@@ -386,7 +386,7 @@ function pick(x,y,onlyIndex=null){
   let best=null;
   state.routes.forEach((route,index)=>{
     if(onlyIndex!==null&&onlyIndex!==index)return;
-    const st=stations(route.path);
+    const st=route.stations?.length===route.path.length?route.stations:stations(route.path);
     for(let i=1;i<route.path.length;i++){
       const a=project(route.path[i-1]),b=project(route.path[i]),d=[b[0]-a[0],b[1]-a[1]],dd=dot(d,d);
       const t=dd?Math.max(0,Math.min(1,dot([x-a[0],y-a[1]],d)/dd)):0;
@@ -397,16 +397,16 @@ function pick(x,y,onlyIndex=null){
     }
   });return best;
 }
-function slicePath(path,start,end){const st=stations(path);return [at(path,start,st),...path.filter((p,i)=>st[i]>start&&st[i]<end),at(path,end,st)];}
+function slicePath(path,start,end,st=stations(path)){return [at(path,start,st),...path.filter((p,i)=>st[i]>start&&st[i]<end),at(path,end,st)];}
 function makePreviewComponents(route,path,hose){
-  const total=stations(path).at(-1),L=hose.hose_length_mm,S=hose.sleeve_length_mm,s=hose.position_s_mm;
+  const st=route.stations?.length===path.length?route.stations:stations(path),total=st.at(-1),L=hose.hose_length_mm,S=hose.sleeve_length_mm,s=hose.position_s_mm;
   const cuts=[0,s-L/2-S,s-L/2,s+L/2,s+L/2+S,total],kinds=["aluminum","sleeve","hose","sleeve","aluminum"];
-  return kinds.map((kind,i)=>{const source=route.components.find(c=>c.kind===kind);return {kind,color:source.color,radius:source.radius,path:slicePath(path,Math.max(0,cuts[i]),Math.min(total,cuts[i+1]))};}).filter((c,i)=>cuts[i+1]-cuts[i]>1e-7);
+  return kinds.map((kind,i)=>{const source=route.components.find(c=>c.kind===kind);return {kind,color:source.color,radius:source.radius,path:slicePath(path,Math.max(0,cuts[i]),Math.min(total,cuts[i+1]),st)};}).filter((c,i)=>cuts[i+1]-cuts[i]>1e-7);
 }
 function displayedHose(){const route=state.routes[selected];if(!route)return null;const edit=gesture?.hose||pending;
   return edit?.kind==="hose"?{...route.hose,position_s_mm:edit.center,hose_length_mm:edit.length}:route.hose;}
-function hoseHandles(){const route=state.routes[selected],hose=displayedHose();if(!route||!hose)return[];const s=hose.position_s_mm,L=hose.hose_length_mm;
-  return [{kind:"start",station:s-L/2},{kind:"move",station:s},{kind:"end",station:s+L/2}].map(h=>({...h,point:at(route.path,h.station)}));}
+function hoseHandles(){const route=state.routes[selected],hose=displayedHose();if(!route||!hose)return[];const s=hose.position_s_mm,L=hose.hose_length_mm,st=route.stations?.length===route.path.length?route.stations:stations(route.path);
+  return [{kind:"start",station:s-L/2},{kind:"move",station:s},{kind:"end",station:s+L/2}].map(h=>({...h,point:at(route.path,h.station,st)}));}
 function pickHoseHandle(x,y){let best=null;for(const handle of hoseHandles()){const p=project(handle.point),distance=Math.hypot(x-p[0],y-p[1]);if(distance<11&&(!best||distance<best.distance))best={...handle,distance};}return best;}
 function position(event){const rect=canvas.getBoundingClientRect();return[event.clientX-rect.left,event.clientY-rect.top];}
 canvas.addEventListener("contextmenu",event=>event.preventDefault());

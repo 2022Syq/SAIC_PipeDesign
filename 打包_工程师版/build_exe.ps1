@@ -86,9 +86,11 @@ $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
 }
-$versionGuide = Join-Path $packageRoot "v2.1_使用说明.md"
-if (Test-Path -LiteralPath $versionGuide) {
-    Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp "v2.1_使用说明.md") -Force
+foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md")) {
+    $versionGuide = Join-Path $packageRoot $guideName
+    if (Test-Path -LiteralPath $versionGuide) {
+        Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force
+    }
 }
 
 # Keep only the reviewable publish directory; PyInstaller's intermediate

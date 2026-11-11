@@ -1,9 +1,12 @@
+import math
+
 import pytest
 
 from pipe_config import PipeInstance
 from route_clearance import (
     check_pipe_clearance,
     check_route_clearance,
+    component_paths,
     double_clamp_report,
     sample_route,
 )
@@ -127,3 +130,25 @@ def test_local_hose_envelopes_block_overlap_but_do_not_expand_distant_metal():
     moved = check_pipe_clearance(a, route(0, 20, 40), b, route(13, 70, 90))
     assert moved['minimum_clearance'] == pytest.approx(1)
     assert moved['valid']
+
+
+@pytest.mark.parametrize('has_component_path', [True, False])
+def test_component_clearance_keeps_true_arc_material_boundary(has_component_path):
+    # The 90-degree arc is 15.708 mm long, but its coarse chord is 14.142 mm.
+    # Cutting a global sampled path at the true station would move the hose
+    # start 1.566 mm down the next straight and miss a real overlap there.
+    start, end = [0.0, 10.0, 0.0], [0.0, 30.0, 0.0]
+    component = {'kind': 'hose', 'start_s': math.pi * 5, 'end_s': math.pi * 5 + 20,
+                 'outer_radius': 1.0,
+                 'segments': [{'type': 'line', 'start': start, 'end': end}]}
+    if has_component_path:
+        component['path'] = [start, end]
+    route = {'engineered_path': [[10.0, 0.0, 0.0], start, end],
+             'component_segments': [component]}
+    exact = component_paths(route, 0.5)[0]
+    assert exact['path'][0] == start
+    assert exact['path'][-1] == end
+    crossing = check_route_clearance(exact['path'], exact['radius'],
+                                    [[-1.0, 10.0, 0.0], [1.0, 10.0, 0.0]], 0.25)
+    assert crossing['minimum_clearance'] == pytest.approx(-1.25)
+    assert not crossing['valid']

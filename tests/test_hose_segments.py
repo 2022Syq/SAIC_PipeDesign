@@ -91,7 +91,7 @@ class HoseSegmentTests(unittest.TestCase):
         self.assertAlmostEqual(layout["position_s_mm"], 180.0)
         self.assertAlmostEqual(layout["position_ratio"], 0.6)
 
-    def test_hose_bend_radius_is_warning_only(self):
+    def test_hose_bend_radius_is_hard_failure(self):
         better_arc = {
             "type": "arc", "center": [0.0, 0.0, 0.0], "radius": 49.0,
             "angle_deg": 90.0, "start": [49.0, 0.0, 0.0], "end": [0.0, 49.0, 0.0],
@@ -101,21 +101,13 @@ class HoseSegmentTests(unittest.TestCase):
              "angle_deg": 90.0, "start": [40.0, 0.0, 0.0], "end": [0.0, 40.0, 0.0]},
             better_arc,
         ]
-        warning = build_hose_layout(
+        result = build_hose_layout(
             139.800, [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}], SPECS, segments,
         )
-        self.assertTrue(warning["valid"])
-        warning_item = next(item for item in warning["warnings"] if item["rule"] == "hose_bend_radius")
-        self.assertEqual(warning_item["action"], "generate_anyway")
-        self.assertAlmostEqual(warning_item["minimum_actual_radius_mm"], 40.0)
-        hard = build_hose_layout(
-            139.800,
-            [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}],
-            SPECS,
-            segments,
-        )
-        self.assertTrue(hard["valid"])
-        self.assertIn("hose_bend_radius", {item["rule"] for item in hard["warnings"]})
+        self.assertFalse(result["valid"])
+        hard_item = next(item for item in result["hard_failures"] if item["rule"] == "hose_bend_radius")
+        self.assertEqual(hard_item["action"], "search_position_or_reject")
+        self.assertAlmostEqual(hard_item["minimum_actual_radius_mm"], 40.0)
 
         manual = build_hose_layout(
             139.800,
@@ -125,7 +117,25 @@ class HoseSegmentTests(unittest.TestCase):
         )
         hose = next(item for item in manual["components"] if item["kind"] == "hose")
         self.assertAlmostEqual((hose["start_s"] + hose["end_s"]) / 2.0, 62.831853)
-        self.assertTrue(any(item["rule"] == "hose_bend_radius" for item in manual["warnings"]))
+        self.assertTrue(any(item["rule"] == "hose_bend_radius" for item in manual["hard_failures"]))
+
+    def test_automatic_hose_position_moves_clear_of_an_undersized_bend(self):
+        radius = 40.0
+        arc_length = math.pi * radius / 2.0
+        path = np.array([[0., 0., 0.], [100. + arc_length + 100., 0., 0.]])
+        segments = [
+            {"type": "line", "start": [0., 0., 0.], "end": [100., 0., 0.]},
+            {"type": "arc", "center": [100., 40., 0.], "radius": radius,
+             "angle_deg": 90., "start": [100., 0., 0.], "end": [140., 40., 0.]},
+            {"type": "line", "start": [140., 40., 0.], "end": [240., 40., 0.]},
+        ]
+        entry = {"core_spec": "metal_9", "cover_spec": "hose_8DE3"}
+        layout = main3._build_hose_layout_for_route(
+            path, [entry], SPECS, segments, {"pipe_radius": 4.5}, None,
+        )
+        self.assertTrue(layout["valid"], layout)
+        self.assertEqual(layout["position_s_mm"], 45.0)
+        self.assertTrue(any(item["rule"] == "hose_position_auto_shifted" for item in layout["warnings"]))
 
     def test_total_span_over_route_falls_back_to_full_aluminum(self):
         layout = build_hose_layout(
