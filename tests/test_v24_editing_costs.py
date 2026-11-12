@@ -5,22 +5,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from shapely.geometry import box
-
-from test_pipe_ui import straight_pipe
+from test_pipe_ui import straight_pipe, curved_hose_pipe, open_model
 from pipe_config import RunConfig
 from pipe_ui.editing import (apply_waypoints, waypoint_report, optimize_route, bounded_deviation,
                              edit_settings, _optimization_stages)
 from pipe_ui.engineering import edit_route, refresh_route, hose_entry
 from pipe_ui.geometry import RouteCurve
 from pipe_ui.costing import build_costs, default_prices, export_xlsx, route_version, validate_prices
-
-
-def open_model():
-    from main2 import DualSectionModel
-    return DualSectionModel(
-        [{"axis":"x","value":0.,"polys":[box(-2000,-2000,2000,2000)],"raw":{}}],
-        [{"axis":"y","value":0.,"polys":[box(-2000,-2000,2000,2000)],"raw":{}}])
 
 
 def test_multiple_points_keep_xyz_targets_and_previous_waypoint_after_reopen():
@@ -160,13 +151,53 @@ def test_missing_price_quantity_and_formula_like_labels(tmp_path):
     with pytest.raises(ValueError):validate_prices(prices)
 
 
-def test_legacy_short_hose_viewable_but_export_blocked():
+def test_legacy_short_hose_viewable_but_v3_conversion_rejects_it():
     pipe,route=straight_pipe()
+    # Legacy viewing is handled by Workbench without reconstruction; attempting
+    # v3 conversion must not inherit that old 30 mm geometry as acceptable.
+    legacy_route={"pipe_id":"A","segments":[dict(type="line",start=[0,0,0],end=[600,0,0])]}
     legacy={**hose_entry(route,pipe),"min_length_mm":30,"hose_length_mm":30}
-    checked=refresh_route(route,pipe,legacy)
-    assert hose_entry(checked,pipe)["hose_length_mm"]==30
-    assert not checked["exportable"]
-    assert any(r["rule"]=="hose_length" for r in checked["constraint_report"]["hard_failures"])
+    before=copy.deepcopy(legacy_route)
+    with pytest.raises(ValueError,match="真实弧长.*100"):
+        refresh_route(legacy_route,pipe,legacy,open_model())
+    assert legacy_route==before
+
+
+def test_upstream_edit_keeps_downstream_hose_boundaries_and_updates_stations():
+    model=open_model()
+    pipe,route=straight_pipe(model=model)
+    # Keep a positional point after the hose: it must follow the new arc-length
+    # coordinate while its physical position and the hose itself stay fixed.
+    route["editor_waypoints"]=[dict(id="after_hose",station=550.,point=[550.,0.,0.])]
+    before_hose=next(c for c in route["component_segments"] if c["kind"]=="hose")
+    changed=edit_route(route,pipe,{"kind":"batch","points":[dict(id="upstream",station=150.,point=[150.,10.,0.])],
+                                  "settings":{"influence_mm":100.}},model)
+    after_hose=next(c for c in changed["component_segments"] if c["kind"]=="hose")
+    length_change=changed["engineered_length"]-route["engineered_length"]
+    assert length_change>1.
+    assert after_hose["segments"]==before_hose["segments"]
+    assert after_hose["start_s"]==pytest.approx(before_hose["start_s"]+length_change)
+    assert after_hose["end_s"]==pytest.approx(before_hose["end_s"]+length_change)
+    point=next(p for p in changed["editor_waypoints"] if p["id"]=="after_hose")
+    assert point["station"]==pytest.approx(550.+length_change)
+    assert point["point"]==[550.,0.,0.]
+    assert changed["ui_environment_checked"] and not changed.get("hard_conflicts")
+    reopened=refresh_route(changed,pipe,hose_entry(changed,pipe),model)
+    assert next(c for c in reopened["component_segments"] if c["kind"]=="hose")["segments"]==before_hose["segments"]
+
+
+def test_real_spline_counts_once_in_parameters_and_zero_metal_bend_fees():
+    from pipe_ui.engineering import parameter_rows
+    pipe,route=curved_hose_pipe(open_model())
+    assert route["formal_valid"] and route["exportable"]
+    hose=next(c for c in route["component_segments"] if c["kind"]=="hose")
+    assert len(hose["segments"])==1 and hose["segments"][0]["type"]=="spline"
+    assert not hose["spline_report"]["is_straight"]
+    count=next(r for r in parameter_rows(pipe,route) if r["label"]=="弯曲数量（含胶管）")
+    assert count["actual"]==1
+    costs=build_costs([route],RunConfig((pipe,)),default_prices())
+    assert next(item for item in costs["details"] if item["key"]=="bend")["quantity"]==0
+    assert next(item for item in costs["materials"] if item["kind"]=="hose")["length_mm"]==pytest.approx(hose["length_mm"])
 
 
 def test_catia_save_does_not_close_same_name_in_another_folder(tmp_path):

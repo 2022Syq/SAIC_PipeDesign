@@ -93,8 +93,8 @@ class HoseSegmentTests(unittest.TestCase):
 
     def test_hose_bend_radius_is_hard_failure(self):
         better_arc = {
-            "type": "arc", "center": [0.0, 0.0, 0.0], "radius": 49.0,
-            "angle_deg": 90.0, "start": [49.0, 0.0, 0.0], "end": [0.0, 49.0, 0.0],
+            "type": "arc", "center": [0.0, 0.0, 0.0], "radius": 45.0,
+            "angle_deg": 90.0, "start": [45.0, 0.0, 0.0], "end": [0.0, 45.0, 0.0],
         }
         segments = [
             {"type": "arc", "center": [0.0, 0.0, 0.0], "radius": 40.0,
@@ -107,7 +107,8 @@ class HoseSegmentTests(unittest.TestCase):
         self.assertFalse(result["valid"])
         hard_item = next(item for item in result["hard_failures"] if item["rule"] == "hose_bend_radius")
         self.assertEqual(hard_item["action"], "search_position_or_reject")
-        self.assertAlmostEqual(hard_item["minimum_actual_radius_mm"], 49.0)
+        self.assertAlmostEqual(hard_item["minimum_actual_radius_mm"], 45.0)
+        self.assertAlmostEqual(hard_item["minimum_mm"], 3*15.0)
 
         manual = build_hose_layout(
             239.800,
@@ -138,18 +139,17 @@ class HoseSegmentTests(unittest.TestCase):
         self.assertLessEqual(layout["position_s_mm"], 150.0)
         self.assertTrue(any(item["rule"] == "hose_position_auto_shifted" for item in layout["warnings"]))
 
-    def test_total_span_over_route_falls_back_to_full_aluminum(self):
+    def test_total_span_over_route_is_hard_failure_without_losing_hose(self):
         layout = build_hose_layout(
             89.0,
             [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}],
             SPECS,
         )
-        self.assertTrue(layout["valid"])
-        self.assertFalse(layout["enabled"])
-        self.assertEqual(layout["fallback"], "all_aluminum")
-        self.assertEqual(layout["fallback_reason"], "hose_total_span")
-        warning = next(item for item in layout["warnings"] if item["rule"] == "hose_total_span")
-        self.assertEqual(warning["action"], "fallback_to_full_aluminum")
+        self.assertFalse(layout["valid"])
+        self.assertTrue(layout["enabled"])
+        self.assertNotIn("fallback", layout)
+        failure = next(item for item in layout["hard_failures"] if item["rule"] == "hose_total_span")
+        self.assertEqual(failure["action"], "reject_candidate")
         self.assertEqual(layout["components"], [])
 
     def test_mapping_and_minimums_are_rejected(self):

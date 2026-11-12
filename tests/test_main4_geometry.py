@@ -76,7 +76,7 @@ def test_split_arc_pieces_cannot_hide_over_limit_manufacturing_bend(tmp_path: Pa
         )
 
 
-def test_export_blocks_hose_minimum_even_without_constraint_report(tmp_path: Path):
+def test_export_blocks_legacy_join_hose_without_constraint_report(tmp_path: Path):
     route = _route([{
         "type": "line", "start": [0.0, 0.0, 0.0], "end": [100.0, 0.0, 0.0],
     }])
@@ -87,7 +87,7 @@ def test_export_blocks_hose_minimum_even_without_constraint_report(tmp_path: Pat
         "segments": [_arc(15.0, 0.0, 30.0)],
     }]
 
-    with pytest.raises(ValueError, match="hose bend radius 15.000.*50.000"):
+    with pytest.raises(ValueError, match="转换.*v3"):
         create_catia_part(
             route, tmp_path / "small_hose_bend.CATPart", 4.5, False, False,
             allow_constraint_warnings=True,
@@ -161,25 +161,26 @@ def _mixed_material_route(last_metal_radius=15.0):
 
 
 def test_uniform_radius_spans_all_metal_components_but_excludes_hose():
-    validate_catia_route_geometry(_mixed_material_route())
+    with pytest.raises(ValueError, match="转换.*v3"):
+        validate_catia_route_geometry(_mixed_material_route())
     with pytest.raises(ValueError, match="metal bend radii are not uniform"):
         validate_catia_route_geometry(_mixed_material_route(last_metal_radius=20.0))
 
 
 @pytest.mark.parametrize("explicit_minimum", [None, 1.0, 60.0])
-def test_legacy_hose_checks_saaa_and_stricter_configured_radius(explicit_minimum):
+def test_legacy_hose_requires_explicit_conversion_regardless_of_old_radius(explicit_minimum):
     arc = _arc(45.0 if explicit_minimum != 60.0 else 50.0, 0.0, 30.0)
     component = {"kind": "hose", "spec_id": "hose_8DE3", "segments": [arc]}
     if explicit_minimum is not None:
         component["minimum_bend_radius_mm"] = explicit_minimum
     route = {**_route([arc]), "component_segments": [component]}
-    with pytest.raises(ValueError, match="hose bend radius"):
+    with pytest.raises(ValueError, match="转换.*v3"):
         validate_catia_route_geometry(route)
 
 
 @pytest.mark.parametrize("minimum", [float("nan"), float("inf")])
-def test_export_rejects_non_finite_configured_hose_minimum(minimum):
+def test_legacy_hose_conversion_gate_does_not_evaluate_obsolete_radius(minimum):
     route = _mixed_material_route()
     route["component_segments"][1]["minimum_bend_radius_mm"] = minimum
-    with pytest.raises(ValueError, match="finite positive hose minimum"):
+    with pytest.raises(ValueError, match="转换.*v3"):
         validate_catia_route_geometry(route)

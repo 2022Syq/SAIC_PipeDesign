@@ -772,6 +772,8 @@ def run_multi_pipe(
         from pipe_config import merge_measured_points
 
         config = merge_measured_points(config, points_path)
+    from v3_geometry import preflight_config
+    preflight_config(config)
     pipes = _config_pipes(config)
     pipes_by_id = {_pipe_id(pipe, index): pipe for index, pipe in enumerate(pipes)}
     from main1 import build_shared_space

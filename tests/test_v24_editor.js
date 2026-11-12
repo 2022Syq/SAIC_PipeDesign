@@ -60,3 +60,15 @@ assert.match(node('optimizationSummary').textContent,/路线问题 8→0 项/);
 assert.match(node('optimizationSummary').textContent,/途径点最大误差 0\.08 mm/);
 assert.match(node('optimizationSummary').textContent,/途径点容差 0\.1→0\.5 mm/);
 assert.match(node('optimizationSummary').textContent,/仍有提醒：缺少铝套尺寸/);
+vm.runInContext(`
+ pending={kind:'batch',points:[{id:'draft',station:150,point:[150,10,0]}],remove_ids:[]};
+ let requestArgs=null;job=(name,args)=>{requestArgs={name,args};};
+ $('optimizeRoute').onclick();
+ assert.equal(requestArgs.name,'optimize');
+ assert.equal(requestArgs.args.edit.points[0].id,'draft');
+ state.optimization_candidate.source_edit=structuredClone(requestArgs.args.edit);
+ renderV24Controls();assert.equal($('acceptOptimization').disabled,false);
+ pending.points[0].point[1]=11;
+ renderV24Controls();assert.equal($('acceptOptimization').disabled,true);
+ assert.equal($('optimizeRoute').disabled,false);
+`,scope);

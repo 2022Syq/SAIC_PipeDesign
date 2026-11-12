@@ -52,6 +52,9 @@ def _segment_length(segment: Mapping[str, Any]) -> float:
         return math.sqrt(sum((float(x) - float(y)) ** 2 for x, y in zip(a, b)))
     if segment.get("type") == "arc":
         return abs(math.radians(float(segment["angle_deg"]))) * float(segment["radius"])
+    if segment.get("type") == "spline":
+        from hose_spline import arc_length
+        return arc_length(segment)
     raise ValueError(f"unsupported engineered segment type: {segment.get('type')}")
 
 
@@ -81,10 +84,12 @@ def _hose_radius_report(
     ]
     actual = min(radii) if radii else None
     return {
-        "valid": actual is None or actual + 1e-6 >= minimum,
+        "valid": actual is None or actual > minimum,
         "actual_radii_mm": radii,
         "minimum_actual_radius_mm": actual,
         "minimum_mm": minimum,
+        "strict": True,
+        "method": "preliminary_source_arc_check",
     }
 
 
@@ -148,38 +153,36 @@ def build_hose_layout(
         # the product's hard minimum or be exported as a compliant component.
         minimum_length = max(100.0, minimum_length)
         hose_length = _number(raw.get("hose_length_mm", minimum_length), f"PIPE_SEGMENTS[{index}].hose_length_mm",
-                              minimum=1e-6 if allow_constraint_warnings else minimum_length)
-        if hose_length < minimum_length:
+                              minimum=1e-6 if allow_constraint_warnings else minimum_length-1e-6)
+        # Exact station subtraction can produce 99.99999999999997 for 100 mm.
+        # This inclusive length limit uses geometry precision; strict R > 3D does not.
+        if hose_length + 1e-6 < minimum_length:
             hard_failures.append({"rule": "hose_length", "actual_mm": hose_length, "minimum_mm": minimum_length})
         sleeve_length = _number(raw.get("sleeve_length_mm", default_sleeve_length_mm), f"PIPE_SEGMENTS[{index}].sleeve_length_mm", minimum=1e-6)
-        table_minimum_radius = float(hose.get("minimum_bend_radius", 0.0))
-        minimum_radius = max(table_minimum_radius, _number(
-            raw.get("minimum_bend_radius_mm", table_minimum_radius),
-            f"PIPE_SEGMENTS[{index}].minimum_bend_radius_mm",
-            minimum=0.0,
-        ))
+        # v3 explicitly supersedes SAAA hose R50/R60/R75 and any legacy entry
+        # override. The accepted final Spline is independently checked later.
+        minimum_radius = 3.0*_number(hose.get("outer_diameter"),
+                                   f"PIPE_SEGMENTS[{index}].outer_diameter", minimum=1e-9)
         total_span = hose_length + 2.0 * sleeve_length
         # Manual edits must retain the requested material layout. Never silently
         # replace an overlong hose with metal or move it away from the user target.
         if allow_constraint_warnings and total_span > path_length + 1e-6:
             raise ValueError("路线长度不足以容纳胶管和两端铝套，未接受此次修改")
         if total_span > path_length + 1e-7:
-            warnings.append({
+            hard_failures.append({
                 "rule": "hose_total_span",
                 "index": index,
                 "required_mm": total_span,
                 "available_mm": path_length,
-                "action": "fallback_to_full_aluminum",
+                "action": "reject_candidate",
             })
             return {
-                "enabled": False,
-                "valid": True,
+                "enabled": True,
+                "valid": False,
                 "components": [],
-                "hard_failures": [],
+                "hard_failures": hard_failures,
                 "warnings": warnings,
                 "path_length_mm": path_length,
-                "fallback": "all_aluminum",
-                "fallback_reason": "hose_total_span",
                 "position_s_mm": None,
                 "position_ratio": None,
             }
@@ -236,11 +239,9 @@ def build_hose_layout(
             hard_failures.append({"rule": "hose_segment_overlap", "index": index})
         occupied.append((total_start, total_end))
 
-        sleeve_radius = float(hose.get("outer_diameter", 0.0)) / 2.0 + _number(
-            raw.get("sleeve_radial_clearance_mm", default_sleeve_radial_clearance_mm),
-            f"PIPE_SEGMENTS[{index}].sleeve_radial_clearance_mm",
-            minimum=0.0,
-        )
+        # Sleeve dimensions inherit the actual hose dimensions in v3. An old
+        # radial-clearance parameter is not a permitted outer-diameter override.
+        sleeve_radius = float(hose["outer_diameter"]) / 2.0
         components.extend([
             {"kind": "sleeve", "spec_id": hose_spec, "core_spec": core_spec, "start_s": total_start, "end_s": total_start + sleeve_length, "outer_radius": sleeve_radius},
             {"kind": "hose", "spec_id": hose_spec, "core_spec": core_spec, "start_s": hose_start, "end_s": hose_end, "outer_radius": float(hose["outer_diameter"]) / 2.0},
@@ -258,6 +259,7 @@ def build_hose_layout(
         components[-2]["position_ratio"] = chosen_center / path_length if path_length else None
         components[-2]["minimum_bend_radius_mm"] = minimum_radius
         components[-2]["length_mm"] = hose_length
+        components[-2]["minimum_length_mm"] = minimum_length
         components[-1]["position_mode"] = position_mode
         components[-1]["position_adjusted"] = position_adjusted
         components[-1]["position_s_mm"] = chosen_center

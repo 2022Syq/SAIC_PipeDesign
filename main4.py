@@ -2,7 +2,7 @@
 """
 Create a CATIA CATPart from a main3 engineered pipe route.
 
-The centerline is built from main3's line/arc segments, not a fitted spline.
+Metal uses exact line/arc geometry; v3 hoses use one native CATIA Spline.
 
 Example:
     & c:\\envs\\occ_env\\python.exe c:/Users/user/Desktop/PY3/main4.py --case1
@@ -78,7 +78,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def select_route(result: dict, args: argparse.Namespace) -> tuple[int, dict]:
-    routes = result.get("routes") or []
+    routes = result.get("routes") or ([result] if result.get("segments") else [])
     if not routes:
         raise ValueError("No routes found in route_engineered.json. Run main3.py first.")
 
@@ -181,6 +181,9 @@ def segment_tangents(segment: dict) -> tuple[list[float], list[float]]:
     if segment.get("type") == "line":
         direction = vec_unit(vector(start, end))
         return direction, direction
+    if segment.get("type") == "spline":
+        from hose_spline import derivatives
+        return vec_unit(derivatives(segment, 0.)[0]), vec_unit(derivatives(segment, 1.)[0])
     center = segment["center"]
     start_radius = vector(center, start)
     end_radius = vector(center, end)
@@ -223,8 +226,11 @@ def validate_centerline_segments(segments: list[dict], *, route_name: str = "rou
     tolerance = 1e-3
     for index, segment in enumerate(segments):
         segment_type = segment.get("type")
-        if segment_type not in {"line", "arc"}:
+        if segment_type not in {"line", "arc", "spline"}:
             raise ValueError(f"Route {route_name} segment {index + 1} is not a line or true arc.")
+        if segment_type == "spline":
+            from catia_v3 import native_spline_definition
+            native_spline_definition(segment)
         start, end = segment["start"], segment["end"]
         if any(len(point) != 3 or any(not math.isfinite(float(value)) for value in point)
                for point in (start, end)):
@@ -284,15 +290,22 @@ def validate_catia_route_geometry(route: dict) -> None:
         raise ValueError("CATPart export requires a finite physical bend-angle limit.") from exc
     if not math.isfinite(maximum_angle) or not 0.0 < maximum_angle < 180.0:
         raise ValueError("CATPart export requires a physical bend-angle limit between 0 and 180 degrees.")
-    excessive = [angle for angle in physical_bend_angles(segments) if angle > maximum_angle + 1e-6]
+    components = route.get("component_segments") or []
+    metal_groups = [component for component in components if component.get("kind") == "aluminum"] if components else [{"segments": segments}]
+    excessive = [angle for component in metal_groups for angle in physical_bend_angles(component.get("segments", [])) if angle > maximum_angle + 1e-6]
     if excessive:
         raise ValueError(
             f"CATPart export blocked: complete bend angle {max(excessive):.3f}° "
             f"exceeds the {maximum_angle:.3f}° limit."
         )
+    metal_minimum_angle = float(route.get("engineering_parameters", {}).get("bend_angle_minimum",
+                               getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
+    if not math.isfinite(metal_minimum_angle) or metal_minimum_angle < 5.:
+        raise ValueError("CATPart export requires a metal bend-angle hard minimum of at least 5 degrees")
+    if any(angle < metal_minimum_angle-1e-6 for component in metal_groups
+           for angle in physical_bend_angles(component.get("segments", []))):
+        raise ValueError(f"CATPart export blocked: metal bend angle is below {metal_minimum_angle:g} degrees")
 
-    components = route.get("component_segments") or []
-    metal_groups = [component for component in components if component.get("kind") == "aluminum"] if components else [{"segments": segments}]
     for component in components:
         component_segments = component.get("segments") or []
         if component_segments:
@@ -334,18 +347,139 @@ def validate_catia_route_geometry(route: dict) -> None:
     for component in components:
         if str(component.get("kind")) != "hose":
             continue
-        hose_arcs = [segment for segment in (component.get("segments") or []) if segment.get("type") == "arc"]
-        if not hose_arcs:
+        if route.get("constraint_version") != "v3":
+            raise ValueError("旧版胶管必须明确转换并重新规划为 v3 原生 Spline 后导出")
+    if route.get("constraint_version") == "v3":
+        validate_v3_components(route)
+
+
+def validate_v3_components(route: dict) -> None:
+    """Recompute new hard requirements rather than trusting saved valid flags."""
+    from catia_v3 import component_dimensions, native_spline_definition
+    from hose_spline import validate_spline, deviation_report
+    from pipe_ui.geometry import RouteCurve
+    components = route.get("component_segments") or []
+    if not components:
+        raise ValueError("v3 CATIA export requires final material components")
+    flattened = [segment for component in components for segment in component.get("segments", [])]
+    validate_centerline_segments(flattened, route_name=str(route.get("name", "route")))
+    if flattened != route.get("segments"):
+        raise ValueError("v3 route and component centerline geometry disagree")
+    for key, actual in (("start", flattened[0]["start"]), ("goal", flattened[-1]["end"])):
+        if route.get(key) is not None:
+            fixed = route[key]
+            if len(fixed) != 3 or any(not math.isfinite(float(value)) for value in fixed) or math.dist(fixed, actual) > 1e-3:
+                raise ValueError(f"v3 final centerline does not preserve the finite fixed {key}")
+    entries = list(route.get("pipe_segments") or [])
+    route_length = RouteCurve(flattened).length
+    entries.sort(key=lambda entry: float(entry.get("position_s_mm", float(entry.get("position_ratio", .5))*route_length)))
+    hose_count = sum(c.get("kind") == "hose" for c in components)
+    if entries and len(entries) != hose_count:
+        raise ValueError("v3 configured hose entries and final hose components disagree")
+    station = 0.
+    hose_index = 0
+    for i, component in enumerate(components):
+        if component.get("kind") not in {"aluminum", "sleeve", "hose"}:
+            raise ValueError("v3 final component has an unknown material kind")
+        dimensions = component_dimensions(component, route)
+        prefix = "metal" if component.get("kind") == "aluminum" else "hose"
+        overrides = route.get("engineering_parameters") or {}
+        for key, value in dimensions.items():
+            if f"{prefix}_{key}" in overrides:
+                configured = float(overrides[f"{prefix}_{key}"])
+                if not math.isfinite(configured) or abs(configured-value) > 1e-6:
+                    raise ValueError(f"v3 final component {key} disagrees with the finite engineering override")
+        pieces = component.get("segments") or []
+        actual_length = RouteCurve(pieces).length
+        for key, actual in (("length_mm", actual_length), ("start_s", station), ("end_s", station+actual_length)):
+            if key in component:
+                declared = float(component[key])
+                if not math.isfinite(declared) or abs(declared-actual) > 1e-5:
+                    raise ValueError(f"v3 component {key} disagrees with its actual geometry")
+        station += actual_length
+        if component.get("kind") == "sleeve" and (len(pieces) != 1 or pieces[0].get("type") != "line"):
+            raise ValueError("铝套必须是单一直线轴线")
+        if component.get("kind") != "hose":
             continue
-        hose_spec_id = component.get("spec_id") or route.get("cover_spec")
-        minimum = required_radius(hose_spec_id, "hose", component.get("minimum_bend_radius_mm"),
-                                  overrides.get("hose_bend_radius_minimum"))
-        radii = [float(segment["radius"]) for segment in hose_arcs]
-        if min(radii) + 1e-6 < minimum:
-            raise ValueError(
-                f"CATPart export blocked: hose bend radius {min(radii):.3f} mm is below "
-                f"the {minimum:.3f} mm minimum."
-            )
+        if len(pieces) != 1 or pieces[0].get("type") != "spline":
+            raise ValueError("每段胶管必须由一个原生 Spline 构成")
+        segment = pieces[0]
+        entry = entries[hose_index] if entries else {}
+        hose_index += 1
+        if entry.get("cover_spec") is not None and entry["cover_spec"] != component.get("spec_id"):
+            raise ValueError("v3 configured hose spec and final component disagree")
+        native_spline_definition(segment)
+        report = validate_spline(segment, dimensions["outer_diameter"])
+        if not report["valid"]:
+            raise ValueError(f"CATIA hose validation failed: {report.get('failure_reason')}")
+        minimums = [100., float(component.get("minimum_length_mm", 100.)),
+                    float(entry.get("min_length_mm", entry.get("hose_length_requirement_mm", 100.)))]
+        if any(not math.isfinite(value) or value <= 0 for value in minimums):
+            raise ValueError("胶管配置最小长度必须为有效正数")
+        minimum_length = max(minimums)
+        if report["length_mm"] < minimum_length - 1e-6:
+            raise ValueError(f"胶管本体长度不得小于 {minimum_length:g} mm")
+        reference = segment.get("reference_segments")
+        tolerance = hose_export_tolerance(route, segment)
+        if not reference:
+            raise ValueError("胶管缺少不可变的替换前基准几何")
+        if not deviation_report([segment], reference, tolerance)["valid"]:
+            raise ValueError("胶管相对原基准的最大替换偏差超过上限")
+        if i == 0 or i + 1 == len(components) or any(components[j].get("kind") != "sleeve" for j in (i-1, i+1)):
+            raise ValueError("胶管两端必须各有一只直铝套")
+        plane = report["plane"]
+        sleeve_length = float(entry.get("sleeve_length_mm", getattr(settings, "DEFAULT_ALUMINUM_SLEEVE_LENGTH_MM", 30.)))
+        if not math.isfinite(sleeve_length) or sleeve_length <= 0:
+            raise ValueError("铝套配置长度必须为有效正数")
+        for sleeve in (components[i-1], components[i+1]):
+            if abs(RouteCurve(sleeve["segments"]).length-sleeve_length) > 1e-5:
+                raise ValueError("直铝套实际长度与配置长度不一致")
+            if component_dimensions(sleeve, route) != dimensions:
+                raise ValueError("铝套的外径、内径和壁厚须与相邻胶管相同")
+            for piece in sleeve["segments"]:
+                for point in (piece["start"], piece["end"]):
+                    if abs(vec_dot(vector(plane["origin"], point), plane["normal"])) > 1e-6:
+                        raise ValueError("两只铝套与整条胶管必须共面")
+    sleeve_back_reports(route)
+
+
+def sleeve_back_reports(route: dict) -> list[dict]:
+    """Measure actual final metal geometry; never trust saved back-length values."""
+    from pipe_ui.geometry import RouteCurve
+    from v3_geometry import sleeve_checks
+    components = []
+    station = 0.
+    for component in route.get("component_segments", []):
+        length = RouteCurve(component["segments"]).length
+        components.append({**component, "start_s": station, "end_s": station+length})
+        station += length
+    core_spec = route.get("core_spec") or route.get("active_pipe_spec") or next(
+        (c.get("spec_id") for c in components if c.get("kind") == "aluminum"), None)
+    overrides = route.get("engineering_parameters") or {}
+    reports = []
+    for measured in sleeve_checks(components, core_spec):
+        defaults = getattr(settings, "ALUMINUM_SLEEVE_BACK_LENGTHS", {}).get(measured["spec"])
+        if defaults is None:
+            raise ValueError(f"铝套背长缺少对应 SAAA 极限：{measured['spec']}")
+        recommended = float(overrides.get("sleeve_back_recommended", defaults[0]))
+        minimum = float(overrides.get("sleeve_back_minimum", defaults[1]))
+        if not all(math.isfinite(v) for v in (minimum, recommended)) or not 0 < minimum <= recommended:
+            raise ValueError("铝套背长极限/推荐值必须为有限正数，且推荐值不低于极限")
+        actual = measured["back_length"]
+        status = "hard_failure" if actual+1e-6 < minimum else "warning" if actual+1e-6 < recommended else "passed"
+        reports.append({**measured, "minimum_mm": minimum, "recommended_mm": recommended,
+                        "status": status, "method": "final_component_collinear_metal_length"})
+        if status == "hard_failure":
+            raise ValueError(f"铝套背部实际直线 {actual:.6g} mm 小于极限 {minimum:g} mm")
+    return reports
+
+
+def hose_export_tolerance(route: dict, segment: dict) -> float:
+    value = float(route.get("engineering_parameters", {}).get("hose_fit_tolerance_mm",
+                  segment.get("fit_report", {}).get("tolerance_mm", 1.)))
+    if not math.isfinite(value) or not .1 <= value <= 2.:
+        raise ValueError("胶管样条最大偏差必须在 0.1–2 mm 内")
+    return value
 
 
 def arc_midpoint(segment: dict) -> list[float]:
@@ -410,6 +544,10 @@ def create_segment_curves(factory, part, nodes_body, curve_body, route_name: str
             arc = create_arc_3pt(factory, part, curve_body, p_start, p_mid, p_end)
             try_set_name(arc, f"{route_name}_A{idx:03d}")
             curves.append(arc)
+        elif seg_type == "spline":
+            from catia_v3 import create_native_spline
+            curves.append(create_native_spline(factory, part, nodes_body, curve_body,
+                                               segment, f"{route_name}_Spline{idx:03d}"))
         else:
             raise ValueError(f"Unsupported segment type: {seg_type}")
 
@@ -435,67 +573,12 @@ def create_join_centerline(factory, part, hybrid_body, curves):
     return append_shape(part, hybrid_body, join)
 
 
-def try_call(obj, method_name: str, *args) -> bool:
-    try:
-        getattr(obj, method_name)(*args)
-        return True
-    except Exception:
-        return False
-
-
 def try_set_attr(obj, attr_name: str, value) -> bool:
     try:
         setattr(obj, attr_name, value)
         return True
     except Exception:
         return False
-
-
-def set_visual_color(obj, color: str | None) -> None:
-    """Best-effort CATIA display color; geometry remains the source of truth."""
-    if not color:
-        return
-    value = str(color).lstrip("#")
-    if len(value) != 6:
-        return
-    try:
-        rgb = tuple(int(value[index:index + 2], 16) for index in (0, 2, 4))
-        obj.VisProperties.SetRealColor(*rgb, 1)
-    except Exception:
-        pass
-
-
-def create_circular_sweep(
-    part,
-    hybrid_body,
-    center_curve,
-    radius: float,
-    route_name: str,
-    color: str | None = None,
-):
-    factory = part.HybridShapeFactory
-    center_ref = part.CreateReferenceFromObject(center_curve)
-    sweep = factory.AddNewSweepCircle(center_ref)
-
-    # CATGSMCircularSweep_CenterAndRadius: circular profile from center curve + radius.
-    for attr_name, value in (
-        ("Mode", 6),
-        ("Context", 1),
-        ("TrimOption", 1),
-        ("SmoothActivity", False),
-        ("GuideDeviationActivity", False),
-    ):
-        if not try_set_attr(sweep, attr_name, value):
-            raise RuntimeError(f"CATIA could not set sweep {attr_name}={value}.")
-    if not try_call(sweep, "SetRadius", 1, float(radius)):
-        raise RuntimeError("CATIA could not set the first circular-sweep radius.")
-    if not try_call(sweep, "SetRadius", 2, float(radius)):
-        raise RuntimeError("CATIA could not set the second circular-sweep radius.")
-
-    try_set_name(sweep, f"{route_name}_circular_sweep_r{radius:g}")
-    set_visual_color(sweep, color)
-    set_visual_color(hybrid_body, color)
-    return append_shape(part, hybrid_body, sweep)
 
 
 def normalize_path(path: Path) -> str:
@@ -599,6 +682,11 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
             raise ValueError(f"route {key} is invalid; CATPart export is blocked")
 
     validate_catia_route_geometry(route)
+    if route.get("constraint_version") != "v3":
+        raise ValueError("旧版工程须明确转换并完成 v3 复核后才能正式生成 CATPart")
+    if route.get("constraint_version") == "v3" and not (
+            route.get("ui_environment_checked") is True or route.get("environment_checked") is True):
+        raise ValueError("v3 CATIA export requires completed final-geometry environment validation")
     from pipe_ui.editing import waypoint_report
     if not waypoint_report(route)["valid"]:
         raise ValueError("编辑途径点距离或顺序不符合要求")
@@ -616,88 +704,146 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     part_doc = documents.Add("Part")
     part = part_doc.Part
 
+    from catia_v3 import (audit_native_readback, component_dimensions, curvature_with_control_uncertainty,
+                          create_hollow_rib, measure_hollow_body)
     hybrid_bodies = part.HybridBodies
     try_set_part_identity(part_doc, part, route_name)
     nodes_body = hybrid_bodies.Add()
     try_set_name(nodes_body, f"{route_name}_nodes")
     curve_body = hybrid_bodies.Add()
-    try_set_name(curve_body, f"{route_name}_line_arc_center_curve")
+    try_set_name(curve_body, f"{route_name}_center_curves")
 
     factory = part.HybridShapeFactory
     print(
         f"[CATIA] route={route.get('name')} "
         f"segments={len(segments)} radius={radius:.2f}"
     )
-    components = route.get("component_segments") or []
-    if components:
-        # main3 clips the original line/arc geometry at exact cumulative
-        # distances, so the aluminium core is replaced by three separate
-        # sweeps instead of being left as an overlapping full-length tube.
-        total_nodes = 0
-        for component_index, component in enumerate(components, start=1):
-            component_segments = component.get("segments") or []
-            if not component_segments:
-                continue
-            component_kind = safe_name(component.get("kind", "component"))
-            component_body = hybrid_bodies.Add()
-            body_name = f"{route_name}_{component_kind}_{component_index:02d}"
-            try_set_name(component_body, body_name)
-            segment_curves, point_cache = create_segment_curves(
-                factory,
-                part,
-                nodes_body,
-                component_body,
-                body_name,
-                component_segments,
-            )
-            total_nodes += len(point_cache)
-            center_curve = create_join_centerline(factory, part, component_body, segment_curves)
-            try_set_name(center_curve, f"{body_name}_centerline")
-            if not centerline_only:
-                create_circular_sweep(
-                    part,
-                    component_body,
-                    center_curve,
-                    float(component.get("outer_radius", radius)),
-                    body_name,
-                    component.get("color"),
-                )
-            print(
-                f"[CATIA] component={component_kind} index={component_index} "
-                f"length={float(component.get('length_mm', 0.0)):.2f} mm "
-                f"radius={float(component.get('outer_radius', radius)):.2f}"
-            )
-        print(f"[CATIA] segmented nodes={total_nodes}, components={len(components)}")
-        part.Update()
-    else:
-        segment_curves, point_cache = create_segment_curves(
-            factory,
-            part,
-            nodes_body,
-            curve_body,
-            route_name,
-            segments,
-        )
-        print(f"[CATIA] nodes={len(point_cache)}, curves={len(segment_curves)}")
+    components = route.get("component_segments") or [{"kind": "aluminum", "segments": segments,
+                                                       "spec_id": route.get("core_spec"), "outer_radius": radius}]
+    built, named_splines = [], []
+    for component_index, component in enumerate(components, start=1):
+        component_segments = component.get("segments") or []
+        if not component_segments:
+            raise ValueError("Cannot export an empty material component")
+        body_name = f"{route_name}_{safe_name(component.get('kind', 'component'))}_{component_index:02d}"
+        component_body = hybrid_bodies.Add()
+        component_body.Name = body_name
+        curves, _ = create_segment_curves(factory, part, nodes_body, component_body,
+                                          body_name, component_segments)
+        center_curve = create_join_centerline(factory, part, component_body, curves)
+        center_curve.Name = f"{body_name}_centerline"
+        if component.get("kind") == "hose":
+            named_splines.append((str(center_curve.Name), component_segments[0]))
+        built.append((component, body_name, center_curve, component_body))
+    part.Update()
 
-        center_curve = create_join_centerline(factory, part, curve_body, segment_curves)
-        try_set_name(center_curve, f"{route_name}_line_arc_join")
-        print("[CATIA] center curve: joined line + arc segments")
-
-        part.Update()
-
-        if not centerline_only:
-            try:
-                create_circular_sweep(part, curve_body, center_curve, radius, route_name)
-                part.Update()
-                print("[CATIA] circular sweep pipe created")
-            except Exception as exc:
-                raise RuntimeError(
-                    f"CATIA circular sweep failed for formally valid route {route_name}; "
-                    "the CATPart was not saved"
-                ) from exc
-
-    return save_part_document(catia, part_doc, output)
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    audit = {"status": "in_progress", "constraint_version": route.get("constraint_version", "legacy"),
+             "engineer_acceptance": "pending", "native_splines": [], "hollow_components": [],
+             "sleeve_back_checks": sleeve_back_reports(route)}
+    output.with_suffix(".v3_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        config = catia.SystemConfiguration
+        audit["catia_environment"] = {"version": int(config.Version), "release": int(config.Release),
+                                      "service_pack": int(config.ServicePack), "operating_system": str(config.OperatingSystem),
+                                      "authorized_products": {name: bool(config.IsProductAuthorized(name))
+                                                              for name in ("GSD.prd", "GSO.prd", "PDG.prd", "SPA.prd", "MD2.slt")},
+                                      "required_feature_execution": "native_Spline_and_PartDesign_Rib"}
+    except Exception as exc:
+        audit["catia_environment"] = {"status": "unknown", "reason": str(exc)}
+    if named_splines:
+        iges_path = output.with_suffix(".centerlines.igs")
+        part_doc.ExportData(str(iges_path), "igs")
+        audit["native_splines"] = audit_native_readback(iges_path, named_splines)
+        from hose_spline import make_segment, validate_spline, deviation_report
+        for (name, segment), report in zip(named_splines, audit["native_splines"]):
+            component = next(item[0] for item in built if str(item[2].Name) == name)
+            readback = make_segment(report["readback_control_points"], plane=segment.get("plane"))
+            geometry_report = validate_spline(readback, component_dimensions(component, route)["outer_diameter"],
+                                              plane_tolerance=2e-5)
+            tolerance = hose_export_tolerance(route, segment)
+            fit_report = deviation_report([readback], segment["reference_segments"], tolerance)
+            curvature = curvature_with_control_uncertainty(readback,
+                component_dimensions(component, route)["outer_diameter"], report["serialization_rounding_bound_mm"])
+            fit_report["max_deviation_upper_mm"] += report["serialization_rounding_bound_mm"]
+            fit_report["valid"] = fit_report["valid"] and fit_report["max_deviation_upper_mm"] <= tolerance
+            report.update(geometry=geometry_report, curvature=curvature, final_deviation=fit_report,
+                          nominal_is_straight=validate_spline(segment, component_dimensions(component, route)["outer_diameter"])["is_straight"])
+            if not geometry_report["valid"] or not curvature["valid"] or not fit_report["valid"]:
+                raise RuntimeError(f"CATIA native Spline readback failed final constraints: {name}")
+    bodies = []
+    if not centerline_only:
+        for component, body_name, center_curve, component_body in built:
+            dimensions = component_dimensions(component, route)
+            first = component["segments"][0]
+            body, rib, sketch = create_hollow_rib(part, center_curve, first["start"],
+                                                  segment_tangents(first)[0], dimensions, body_name)
+            report = measure_hollow_body(part_doc, part, body, center_curve, dimensions)
+            audit["hollow_components"].append(report)
+            bodies.append((body.Name, center_curve.Name, component_body.Name, dimensions))
+            selection = part_doc.Selection
+            selection.Clear()
+            selection.Add(sketch)
+            selection.Add(component_body)
+            selection.VisProperties.SetShow(1)
+            selection.Clear()
+            color = str(component.get("color") or "").lstrip("#")
+            if len(color) == 6:
+                selection.Add(body)
+                selection.VisProperties.SetRealColor(*(int(color[j:j+2],16) for j in (0,2,4)), 1)
+                selection.Clear()
+    part.Update()
+    spline_groups = {name: str(next(item[3].Name for item in built if str(item[2].Name) == name))
+                     for name, _ in named_splines}
+    saved = save_part_document(catia, part_doc, output)
+    # Reopen only our generated document; never close or save unrelated models.
+    part_doc.Close()
+    reopened = documents.Open(str(saved))
+    reopened.Part.Update()
+    for body_name, curve_name, group_name, dimensions in bodies:
+        body = reopened.Part.Bodies.Item(body_name)
+        curve = reopened.Part.HybridBodies.Item(group_name).HybridShapes.Item(curve_name)
+        measure_hollow_body(reopened, reopened.Part, body, curve, dimensions)
+    for name, _ in named_splines:
+        group_name = spline_groups[name]
+        curve = reopened.Part.HybridBodies.Item(group_name).HybridShapes.Item(name)
+        if curve._oleobj_.GetTypeInfo().GetDocumentation(-1)[0] != "HybridShapeSpline":
+            raise RuntimeError("Saved CATPart lost its native hose Spline feature")
+    if named_splines:
+        selection = reopened.Selection
+        selection.Clear()
+        for body_name, _, _, _ in bodies:
+            selection.Add(reopened.Part.Bodies.Item(body_name))
+        if bodies:
+            selection.VisProperties.SetShow(1)
+        selection.Clear()
+        for group_name in spline_groups.values():
+            selection.Add(reopened.Part.HybridBodies.Item(group_name))
+        for name, _ in named_splines:
+            selection.Add(reopened.Part.HybridBodies.Item(spline_groups[name]).HybridShapes.Item(name))
+        selection.VisProperties.SetShow(0)
+        selection.Clear()
+        reopened_iges = saved.with_suffix(".reopened_centerlines.igs")
+        reopened.ExportData(str(reopened_iges), "igs")
+        reopened_reports = audit_native_readback(reopened_iges, named_splines)
+        for original, check in zip(audit["native_splines"], reopened_reports):
+            if original["readback_control_points"] != check["readback_control_points"]:
+                raise RuntimeError("Native Spline control net changed during CATPart save/reopen")
+            original["saved_reopened_control_net_identical"] = True
+        for group_name in spline_groups.values():
+            selection.Add(reopened.Part.HybridBodies.Item(group_name))
+        selection.VisProperties.SetShow(1)
+        selection.Clear()
+        for body_name, _, _, _ in bodies:
+            selection.Add(reopened.Part.Bodies.Item(body_name))
+        if bodies:
+            selection.VisProperties.SetShow(0)
+        selection.Clear()
+        reopened.Save()
+    audit.update(status="passed", saved_reopened=True, saved_path=str(saved))
+    saved.with_suffix(".v3_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    return saved
 
 
 def main() -> None:

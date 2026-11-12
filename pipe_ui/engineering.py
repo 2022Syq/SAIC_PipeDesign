@@ -37,8 +37,8 @@ EDITABLE_PARAMETER_KEYS = {
     "metal_material", "metal_outer_diameter", "metal_wall_thickness", "metal_inner_diameter",
     "metal_bend_radius_recommended", "metal_bend_radius_minimum",
     "straight_recommended", "straight_minimum", "teeth_min_inner_diameter",
-    "hose_material", "hose_outer_diameter", "hose_wall_thickness", "hose_bend_radius_recommended",
-    "hose_bend_radius_minimum", "bend_angle_recommended", "bend_angle_minimum", "bend_angle_maximum",
+    "hose_material", "hose_outer_diameter", "hose_inner_diameter", "hose_wall_thickness", "hose_fit_tolerance_mm",
+    "bend_angle_recommended", "bend_angle_minimum", "bend_angle_maximum",
     "display_sample_step_mm", "collision_sample_step_mm",
     "weld_spacing_recommended", "weld_spacing_minimum", "valve_straight_recommended",
     "valve_straight_minimum", "teeth_insert_length_recommended", "teeth_insert_length_minimum",
@@ -72,8 +72,9 @@ def with_specs(config, selections, parameter_edits=None):
         edits = dict(pipe.get("engineering_parameters") or {})
         requested_edits = dict(parameter_edits.get(pipe["pipe_id"], {}))
         edits.update(requested_edits)
-        for key, spec_id in (("metal_bend_radius_minimum", spec),
-                             ("hose_bend_radius_minimum", COVERS[spec])):
+        edits.pop("hose_bend_radius_minimum", None)
+        edits.pop("hose_bend_radius_recommended", None)
+        for key, spec_id in (("metal_bend_radius_minimum", spec),):
             if key in edits and edits[key] is not None:
                 try:
                     minimum = float(edits[key])
@@ -86,6 +87,7 @@ def with_specs(config, selections, parameter_edits=None):
             "bend_angle_maximum": (0.0, 180.0),
             "display_sample_step_mm": (3.0, 20.0),
             "collision_sample_step_mm": (2.0, 8.0),
+            "hose_fit_tolerance_mm": (0.1, 2.0),
         }.items():
             if key in edits and edits[key] is not None:
                 try:
@@ -102,8 +104,8 @@ def with_specs(config, selections, parameter_edits=None):
         if len(entries) > 1:
             raise ValueError("首版每根管仅支持一段胶管，当前配置包含多段")
         entry = dict(entries[0]) if entries else default_hose(spec)
-        entry.update(core_spec=spec, cover_spec=COVERS[spec],
-                     minimum_bend_radius_mm=settings.PIPE_SPECS[COVERS[spec]]["minimum_bend_radius"])
+        entry.update(core_spec=spec, cover_spec=COVERS[spec])
+        entry.pop("minimum_bend_radius_mm", None)
         pipe["pipe_segments"] = [entry]
         for key, value in requested_edits.items():
             if key not in EDITABLE_PARAMETER_KEYS:
@@ -126,8 +128,6 @@ def with_specs(config, selections, parameter_edits=None):
         if "required_clearance" in edits:
             edits["required_clearance"] = float(edits["required_clearance"] or 0.0)
             pipe["required_clearance"] = edits["required_clearance"]
-        if "hose_bend_radius_minimum" in edits:
-            pipe["pipe_segments"][0]["minimum_bend_radius_mm"] = float(edits["hose_bend_radius_minimum"])
         if "hose_length_minimum" in edits:
             minimum = float(edits["hose_length_minimum"])
             if minimum < 100:
@@ -137,6 +137,8 @@ def with_specs(config, selections, parameter_edits=None):
             entry["length_options_mm"] = [minimum]
             entry["hose_length_mm"] = max(float(entry.get("hose_length_mm", minimum)), minimum)
         pipe["engineering_parameters"] = edits
+        from v3_geometry import effective_specs
+        effective_specs(spec, COVERS[spec], edits)
     return RunConfig.from_dict(payload)
 
 
@@ -174,11 +176,13 @@ def hose_entry(route, pipe):
 
 def ui_exportable(route):
     """Bend geometry failures cannot use the workbench's warning export path."""
-    return bool(route.get("geometry_report", {}).get("valid")
+    return bool(route.get("constraint_version") == "v3"
+        and route.get("ui_environment_checked")
+        and route.get("geometry_report", {}).get("valid")
         and route.get("protected_waypoint_geometry", {}).get("valid")
         and not route.get("diagnostic_only")
         and route.get("segments")
-        and all(segment.get("type") in {"line", "arc"} for segment in route["segments"])
+        and all(segment.get("type") in {"line", "arc", "spline"} for segment in route["segments"])
         and not route.get("constraint_report", {}).get("hard_failures")
         and not route.get("hard_conflicts") and not route.get("inter_pipe_conflicts")
         and not any(not r.get("valid") for r in route.get("double_clamp_reports", []))
@@ -192,19 +196,33 @@ def refresh_route(route, pipe, entry, model=None):
                        make_engineering_params, physical_bends, _hose_local_clearance_report)
     curve = RouteCurve(route["segments"])
     sample_step = float(getattr(pipe, "engineering_parameters", {}).get("collision_sample_step_mm", 8.0))
-    sampled, marks = curve.sample(step=sample_step, arc_step_deg=2.0)
-    effective_specs = {key: dict(value) for key, value in settings.PIPE_SPECS.items()}
     overrides = getattr(pipe, "engineering_parameters", {})
-    if pipe.pipe_spec in effective_specs and "metal_outer_diameter" in overrides:
-        effective_specs[pipe.pipe_spec]["outer_diameter"] = float(overrides["metal_outer_diameter"])
     cover_id = str(entry.get("cover_spec", COVERS[pipe.pipe_spec]))
-    if cover_id in effective_specs:
-        for key, value_key in (("material", "hose_material"), ("outer_diameter", "hose_outer_diameter"),
-                               ("wall_thickness", "hose_wall_thickness"), ("minimum_bend_radius", "hose_bend_radius_minimum")):
-            if value_key in overrides:
-                effective_specs[cover_id][key] = overrides[value_key]
-    layout = build_hose_layout(curve.length, [entry], effective_specs,
+    from v3_geometry import effective_specs, construct_layout, bend_counts, sleeve_checks
+    specs = effective_specs(pipe.pipe_spec, cover_id, overrides)
+    entry = copy.deepcopy(entry)
+    # Material boundaries follow their exact geometry after an upstream edit;
+    # old cumulative stations would cut the preserved Spline into a sleeve.
+    if route.get("constraint_version") == "v3" and not route.get("_hose_layout_changed"):
+        splines = [(i, p) for i, p in enumerate(curve.pieces) if p.kind == "spline"]
+        if len(splines) == 1:
+            i, piece = splines[0]
+            entry.update(position_s_mm=float(curve.marks[i]+piece.length/2), hose_length_mm=piece.length)
+        elif route.get("component_segments"):
+            previous = next((c for c in route["component_segments"] if c["kind"] == "hose"), None)
+            if previous:
+                from .editing import project_exact
+                _, start = project_exact(curve, previous["segments"][0]["start"])
+                _, end = project_exact(curve, previous["segments"][-1]["end"])
+                if end > start:
+                    entry.update(position_s_mm=(start+end)/2, hose_length_mm=end-start)
+    layout = build_hose_layout(curve.length, [entry], specs,
                                route["segments"], allow_constraint_warnings=True)
+    layout = construct_layout(route["segments"], layout, specs, float(overrides.get("hose_fit_tolerance_mm", 1.)))
+    route = copy.deepcopy(route)
+    route["segments"] = layout["engineered_segments"]
+    curve = RouteCurve(route["segments"])
+    sampled, marks = curve.sample(step=sample_step, arc_step_deg=2.0)
     local = _hose_local_clearance_report(sampled, layout, model, pipe.planning_radius, route["segments"])
     layout["local_clearance"] = local
     if model is not None and not local["valid"]:
@@ -224,7 +242,7 @@ def refresh_route(route, pipe, entry, model=None):
     components = []
     from hose_segments import COMPONENT_COLORS
     for item in layout["components"]:
-        pieces = curve.clip(item["start_s"], item["end_s"])
+        pieces = item["segments"]
         if pieces:
             components.append({**item, "color": COMPONENT_COLORS[item["kind"]],
                                "segments": pieces,
@@ -232,16 +250,20 @@ def refresh_route(route, pipe, entry, model=None):
                                "length_mm": item["end_s"]-item["start_s"]})
     report = validate_route_constraints(sampled, route, profile, model, layout,
         metal_segment_groups=[c["segments"] for c in components if c["kind"] == "aluminum"],
-        sleeve_specs=[{"spec": pipe.pipe_spec if pipe.pipe_spec == "metal_19_05" else entry["cover_spec"],
-                       "start_s": c["start_s"], "end_s": c["end_s"]}
-                      for c in components if c["kind"] == "sleeve"])
+        sleeve_specs=sleeve_checks(components, pipe.pipe_spec))
     bends = physical_bends(route["segments"])
     result = copy.deepcopy(route)
+    result.pop("_hose_layout_changed", None)
     # These old meshes/reports must not leak into saved results after an edit.
     for key in ("tube_mesh", "component_meshes", "hard_conflicts", "inter_pipe_conflicts",
                 "hard_conflict_components", "collision_report", "double_clamp_reports"):
         result.pop(key, None)
-    result.update(pipe_id=pipe.pipe_id, pipe_segments=[entry],
+    hose = next(c for c in components if c["kind"] == "hose")
+    entry = {**entry, "position_s_mm": (hose["start_s"]+hose["end_s"])/2,
+             "hose_length_mm": hose["length_mm"]}
+    result.update(pipe_id=pipe.pipe_id, pipe_segments=[entry], constraint_version="v3",
+        engineering_parameters=dict(overrides),
+        **bend_counts(components),
         core_spec=pipe.pipe_spec, active_pipe_spec=pipe.pipe_spec,
         cover_spec=entry["cover_spec"], core_outer_radius=pipe.planning_radius,
         engineered_path=sampled.tolist(), collision_path=sampled.tolist(), engineered_length=curve.length,
@@ -263,6 +285,8 @@ def refresh_route(route, pipe, entry, model=None):
                                   and model is not None and not result.get("hard_conflicts"))
     from .editing import waypoint_report
     result["editor_waypoint_report"] = waypoint_report(result)
+    for point, check in zip(result.get("editor_waypoints", []), result["editor_waypoint_report"]["points"]):
+        point["station"] = check["station"]
     result["formal_valid"] = result["formal_valid"] and result["editor_waypoint_report"]["valid"]
     result["exportable"] = ui_exportable(result)
     result["ui_export_policy"] = "constraint_warnings_allowed"
@@ -275,6 +299,7 @@ def edit_route(route, pipe, edit, model=None):
     if edit["kind"] == "hose":
         # Sleeve length is intentionally not accepted from the browser.
         entry.update(position_s_mm=float(edit["center"]), hose_length_mm=float(edit["length"]))
+        candidate["_hose_layout_changed"] = True
     elif edit["kind"] == "batch":
         from .editing import apply_waypoints
         candidate = apply_waypoints(candidate, pipe, edit)
@@ -286,8 +311,10 @@ def edit_route(route, pipe, edit, model=None):
     else:
         raise ValueError("未知的编辑操作")
     candidate = refresh_route(candidate, pipe, entry, model)
+    # This returns a candidate only. The application checks every pipe before
+    # atomically accepting it; geometry diagnostics also feed local optimization.
     if not candidate["geometry_report"]["valid"] or not candidate["protected_waypoint_geometry"]["valid"]:
-        raise ValueError("此次修改破坏了固定端点、挂点或曲线连续性，原路线已保留")
+        raise ValueError("此次修改破坏固定端点、挂点或连续性，原路线已保留")
     return candidate
 
 
@@ -325,6 +352,7 @@ def check_pairs(routes, config):
 
 
 RULE_NAMES = {
+    "hose_spline": "胶管样条、共面或拟合偏差不满足",
     "bend_radius": "金属弯曲半径不足", "uniform_bend_radius": "同一管路存在不同弯曲半径",
     "bend_angle": "弯管角度不足", "bend_angle_maximum": "完整弯曲角度超过上限",
     "bend_spacing": "弯间直线段不足", "hose_bend_radius": "胶管弯曲半径不足",
@@ -353,6 +381,8 @@ def warnings_for(route):
                 if item.get(key) is not None:
                     detail.append(f"{label} {float(item[key]):.2f}")
             result.append(name+("："+" / ".join(detail) if detail else ""))
+            if item.get("reason"):
+                result[-1] += "："+str(item["reason"])
     if not route.get("ui_environment_checked"):
         result.append("环境碰撞未重新校核：缺少当前模型的规划空间数据")
     if route.get("hard_conflicts"):
@@ -424,16 +454,27 @@ def parameter_rows(pipe, route=None):
         minimum_key="teeth_min_inner_diameter")
     for key, name, col, unit, edit_key in (("material", "胶管型号", "H", "", "hose_material"),
         ("outer_diameter", "胶管外径", "I", "mm", "hose_outer_diameter"),
-        ("wall_thickness", "胶管壁厚", "J", "mm", "hose_wall_thickness")):
-        row(name, value(edit_key, cover[key]), cell=f"{col}{min(rowno,4)}", unit=unit,
+        ("wall_thickness", "胶管壁厚", "J", "mm", "hose_wall_thickness"),
+        ("inner_diameter", "胶管内径", "", "mm", "hose_inner_diameter")):
+        row(name, value(edit_key, cover[key]), cell=f"{col}{min(rowno,4)}" if col else "", unit=unit,
             actual_key=None if route else edit_key, input_type="text" if not unit else "number")
     hose = next((c for c in (route or {}).get("hose_layout", {}).get("components", []) if c["kind"] == "hose"), None)
-    hose_radius = _hose_radius_report(hose["start_s"], hose["end_s"], arc_radius_intervals(segments), cover["minimum_bend_radius"]) if hose else None
-    actual = hose_radius["minimum_actual_radius_mm"] if hose_radius else None
-    row("胶管最小弯曲半径", "直线段" if hose and actual is None else actual,
-        recommended=value("hose_bend_radius_recommended", cover["recommended_bend_radius"]),
-        minimum=value("hose_bend_radius_minimum", cover["minimum_bend_radius"]), cell=f"K{min(rowno,4)}",
-        recommended_key="hose_bend_radius_recommended", minimum_key="hose_bend_radius_minimum")
+    hose_radius = hose.get("spline_report") if hose else None
+    actual = hose_radius.get("minimum_radius_lower_bound_mm") if hose_radius else None
+    threshold = 3*float(value("hose_outer_diameter", cover["outer_diameter"]))
+    row("胶管最小曲率半径（保守下界）", "直线，半径无限大" if hose_radius and hose_radius.get("is_straight") else actual,
+        status="normal" if hose_radius and hose_radius.get("valid") else "unknown")
+    row("胶管曲率要求（严格大于3倍外径）", f"> {threshold:g}", unit="mm")
+    row("胶管样条最大允许偏差", float(value("hose_fit_tolerance_mm", 1.)), unit="mm",
+        actual_key=None if route else "hose_fit_tolerance_mm", input_min=.1, input_max=2.)
+    if hose_radius:
+        row("胶管替换最大偏差上界", hose_radius.get("max_deviation_upper_mm"))
+        row("胶管长度变化", hose_radius.get("length_change_mm"))
+        row("胶管与铝套共面误差", hose_radius.get("assembly_plane_error_mm", hose_radius.get("plane_max_error_mm")))
+        row("胶管曲率校核方法", hose_radius.get("method"), unit="")
+        row("胶管曲率校核状态", "通过" if hose_radius.get("valid") else "未通过", unit="")
+    elif route:
+        row("胶管规则版本", "旧工程，尚未完成 v3 样条复核", unit="", status="unknown")
     row("最小弯管角度", min((b["angle_deg"] for b in bends), default=None),
         value("bend_angle_recommended", 10.), value("bend_angle_minimum", 5.), "L2", "°",
         recommended_key="bend_angle_recommended", minimum_key="bend_angle_minimum")
@@ -454,7 +495,9 @@ def parameter_rows(pipe, route=None):
     row("齿形插入胶管长度", recommended=value("teeth_insert_length_recommended", 35.), minimum=value("teeth_insert_length_minimum", 35.),
         cell="Q2", recommended_key="teeth_insert_length_recommended", minimum_key="teeth_insert_length_minimum")
     back = settings.ALUMINUM_SLEEVE_BACK_LENGTHS[pipe.pipe_spec if rowno == 5 else cover_id]
-    row("铝套背部直线段", recommended=value("sleeve_back_recommended", back[0]), minimum=value("sleeve_back_minimum", back[1]),
+    back_values = (route or {}).get("constraint_report", {}).get("aluminum_sleeve_back_lengths", [])
+    row("铝套背部直线段", min((s["actual_mm"] for s in back_values), default=None),
+        recommended=value("sleeve_back_recommended", back[0]), minimum=value("sleeve_back_minimum", back[1]),
         cell=f"R{rowno}", recommended_key="sleeve_back_recommended", minimum_key="sleeve_back_minimum")
     row("铝套轴线操作空间", (route or {}).get("constraint_report", {}).get("aluminum_sleeve_axis_clearance_actual"),
         recommended=value("sleeve_axis_clearance_recommended", 80.), minimum=value("sleeve_axis_clearance_minimum", 65.), cell="T2",
@@ -462,7 +505,8 @@ def parameter_rows(pipe, route=None):
     row("马鞍型号 / 实际尺寸", cell="C8:J13", unit="")
     if route:
         row("总长度", RouteCurve(segments).length)
-        row("弯曲数量", len(bends), unit="处")
+        from v3_geometry import bend_counts
+        row("弯曲数量（含胶管）", bend_counts(route.get("component_segments", []))["total_bend_count"], unit="处")
         row("起点直线段", route.get("geometry_report", {}).get("start_straight_length_mm"))
         row("终点直线段", route.get("geometry_report", {}).get("goal_straight_length_mm"))
     if hose:
@@ -493,6 +537,7 @@ def route_view(route, pipe):
                            "path": local.sample(step=display_step, arc_step_deg=4.0)[0].tolist(),
                            "start_s": component["start_s"], "end_s": component["end_s"]})
     return {"pipe_id": pipe.pipe_id, "color": "#c7b79d", "radius": pipe.planning_radius,
+            "constraint_version": route.get("constraint_version"),
             "editor_waypoints": route.get("editor_waypoints", []),
             "edit_settings": route.get("edit_settings", {}),
             "route_version": route.get("route_version", ""),

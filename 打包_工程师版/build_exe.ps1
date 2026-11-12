@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布"
+    [string]$PublishFolder = "发布_v3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,18 +82,23 @@ foreach ($name in $(if ($SkipExamplePoints) { @() } else { @("multi_pipe_config_
 @("请将待转换的 CATPart/CATProduct 放在此目录，或直接在工作台选择环境模型。", "需要 CATIA 时，工程师电脑仍须安装 CATIA。") |
     Set-Content -LiteralPath (Join-Path $publishApp "upload\使用说明.txt") -Encoding UTF8
 
-& $Python (Join-Path $packageRoot "prepare_v24_examples.py") $outputPath
-if ($LASTEXITCODE -ne 0) { throw "v2.4 示例输入准备失败。" }
+if (-not $SkipExamplePoints) {
+    & $Python (Join-Path $packageRoot "prepare_v24_examples.py") $outputPath
+    if ($LASTEXITCODE -ne 0) { throw "历史示例输入准备失败。" }
+}
 
 $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
 }
-foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md")) {
+foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md", "v3_使用说明.md")) {
     $versionGuide = Join-Path $packageRoot $guideName
     if (Test-Path -LiteralPath $versionGuide) {
         Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force
     }
+}
+foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md")) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot ("doc\" + $recordName)) -Destination $publishApp -Force
 }
 
 # Keep only the reviewable publish directory; PyInstaller's intermediate

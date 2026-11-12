@@ -82,6 +82,7 @@ def build_costs(routes,config,prices):
     price_version=hashlib.sha256(json.dumps(prices,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
     for route in routes:
         pipe_id=route["pipe_id"]; pipe=pipes[pipe_id]; version=route_version(route)
+        v3=route.get("constraint_version")=="v3"
         overrides=pipe.engineering_parameters
         def charge(key,component,length=None,count=None):
             row=lookup.get(key,{"label":key,"unit":"米" if length is not None else "处","price":None,"estimated":True})
@@ -97,13 +98,17 @@ def build_costs(routes,config,prices):
             length=RouteCurve(component["segments"]).length
             cid=f"{pipe_id}-{index:02d}"
             sleeve=kind=="sleeve"
+            outer_diameter=2*component["outer_radius"]
+            inner_diameter=component.get("inner_diameter", overrides.get(prefix+"_inner_diameter",spec.get("inner_diameter")))
+            wall_thickness=component.get("wall_thickness", overrides.get(prefix+"_wall_thickness",spec.get("wall_thickness")))
             materials.append(dict(pipe_id=pipe_id,route_version=version,component=cid,kind=kind,spec=spec_id,
                 material=None if sleeve else overrides.get(prefix+"_material",spec.get("material")),
-                outer_diameter=2*component["outer_radius"],
-                inner_diameter=None if sleeve else overrides.get(prefix+"_inner_diameter",spec.get("inner_diameter")),
-                wall_thickness=None if sleeve else overrides.get(prefix+"_wall_thickness",spec.get("wall_thickness")),
+                outer_diameter=outer_diameter,
+                inner_diameter=inner_diameter,
+                wall_thickness=wall_thickness,
                 length_mm=length,count=1,
-                minimum_bend_radius=None if sleeve else overrides.get(prefix+"_bend_radius_minimum",spec.get("minimum_bend_radius"))))
+                minimum_bend_radius=None if sleeve or (kind=="hose" and not v3) else 3*outer_diameter if kind=="hose" else overrides.get(prefix+"_bend_radius_minimum",spec.get("minimum_bend_radius")),
+                radius_rule="旧规则，未做 v3 复核" if not v3 else "直铝套" if sleeve else "R > 3 × 实际外径（严格大于）" if kind=="hose" else "SAAA 金属下限"))
             charge(f"{kind}:{spec_id}",cid,length,1)
             if kind=="aluminum":
                 metal_bends+=len(physical_bends(component["segments"]))
@@ -120,7 +125,7 @@ def build_costs(routes,config,prices):
         summary.append(dict(pipe_id=pipe_id,route_version=version,subtotal=subtotal,total=None if missing else subtotal,
             unresolved=missing,estimated=any(r["estimated"] for r in items),formal_valid=bool(route.get("formal_valid"))))
     subtotal=float(sum((Decimal(str(r["subtotal"])) for r in summary),Decimal(0)))
-    return dict(schema_version="2.4",price_version=price_version,price_snapshot=prices,materials=materials,details=details,summary=summary,
+    return dict(schema_version="3.0",price_version=price_version,price_snapshot=prices,materials=materials,details=details,summary=summary,
         subtotal=subtotal,total=None if any(r["unresolved"] for r in summary) else subtotal,
         notice="人民币，不含税；预填价格为演示估算，未经供应商报价确认。未通过校核的路线仅作草稿估算。")
 
@@ -129,7 +134,7 @@ def export_xlsx(report,path):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment
     wb=Workbook(); wb.remove(wb.active)
-    sheets=[("材料参数表","materials",[("pipe_id","管路"),("route_version","路线版本"),("component","组件"),("kind","类型"),("material","材料/牌号"),("spec","规格"),("outer_diameter","外径 mm"),("inner_diameter","内径 mm"),("wall_thickness","壁厚 mm"),("length_mm","真实长度 mm"),("count","数量"),("minimum_bend_radius","最小弯曲半径 mm")]),
+    sheets=[("材料参数表","materials",[("pipe_id","管路"),("route_version","路线版本"),("component","组件"),("kind","类型"),("material","材料/牌号"),("spec","规格"),("outer_diameter","外径 mm"),("inner_diameter","内径 mm"),("wall_thickness","壁厚 mm"),("length_mm","真实长度 mm"),("count","数量"),("minimum_bend_radius","弯曲半径边界 mm"),("radius_rule","半径判定规则")]),
             ("成本明细","details",[("pipe_id","管路"),("route_version","路线版本"),("component","组件/工序"),("label","项目"),("unit","单位"),("quantity","计费数量"),("price","单价 CNY"),("amount","金额 CNY"),("status","状态")]),
             ("汇总","summary",[("pipe_id","管路"),("route_version","路线版本"),("subtotal","已定价小计 CNY"),("total","完整合计 CNY"),("unresolved","未定项数"),("estimated","含估算价"),("formal_valid","路线正式有效")])]
     for title,key,columns in sheets:

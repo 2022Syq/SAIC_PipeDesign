@@ -190,6 +190,7 @@ class Workbench:
             pipes = list(self.config.pipes) if self.config else []
             lookup = {p.pipe_id: p for p in pipes}
             return {"token": self.token, "revision": self.revision, "stage": self.stage,
+                    "legacy_readonly": self._legacy_routes(),
                     "prices": copy.deepcopy(getattr(self, "prices", default_prices())),
                     "costs": build_costs(self.routes, self.config, getattr(self, "prices", default_prices())),
                     "optimization_candidate": self._candidate_view(),
@@ -572,13 +573,19 @@ class Workbench:
         if any(not r.get("segments") or r.get("diagnostic_only") for r in raw):
             raise ValueError("结果包含未生成工程曲线的诊断路线，不能作为完整编辑工程打开")
         space_path = data.get("space_path")
-        models_by_pipe = self._load_collision_models(config, space_path)
+        legacy = any(r.get("constraint_version") != "v3" for r in raw)
+        models_by_pipe = {} if legacy else self._load_collision_models(config, space_path)
         pipes = {p.pipe_id: p for p in config.pipes}
-        updated = [refresh_route(r, pipes[r["pipe_id"]], hose_entry(r, pipes[r["pipe_id"]]),
-                    models_by_pipe.get(r["pipe_id"])) for r in raw]
-        if any(not r["geometry_report"]["valid"] or not r["protected_waypoint_geometry"]["valid"] for r in updated):
-            raise ValueError("工程曲线与固定起终点、接口方向或挂点不一致，原工程已保留")
-        check_pairs(updated, config)
+        if legacy:
+            updated = copy.deepcopy(raw)
+            for route in updated:
+                route.update(exportable=False, formal_valid=False, legacy_readonly=True)
+        else:
+            updated = [refresh_route(r, pipes[r["pipe_id"]], hose_entry(r, pipes[r["pipe_id"]]),
+                        models_by_pipe.get(r["pipe_id"])) for r in raw]
+            if any(not r["geometry_report"]["valid"] or not r["protected_waypoint_geometry"]["valid"] for r in updated):
+                raise ValueError("工程曲线与固定起终点、接口方向或挂点不一致，原工程已保留")
+            check_pairs(updated, config)
         draft = validate_draft(data["endpoint_draft"]) if "endpoint_draft" in data else from_config(config)
         reset_models = model_dir != self.model_dir
         if reset_models:
@@ -602,7 +609,64 @@ class Workbench:
         if "config" not in data:
             # Raw route JSON needs its matched inputs saved for later restoration.
             self.save_project(OUTPUT / "sessions" / ("opened_"+stamp()))
-        return {"message": "已打开工程路线", "reset_models": reset_models}
+        return {"message": "已打开旧规则工程，只读查看；请明确转换并完成 v3 复核后编辑或导出" if legacy else "已打开工程路线", "reset_models": reset_models}
+
+    def _legacy_routes(self):
+        return bool(self.routes and any(r.get("constraint_version") != "v3" for r in self.routes))
+
+    def _require_v3(self):
+        if self._legacy_routes():
+            raise ValueError("旧规则工程只读，请先点击“转换并校核 v3”；原工程不会覆盖")
+
+    @staticmethod
+    def _require_valid_routes(routes):
+        failed = [r["pipe_id"] for r in routes if not r.get("formal_valid") or not r.get("exportable")]
+        if failed:
+            raise ValueError("完整硬约束校核未通过（"+"、".join(failed)+"），原路线和编辑草稿保留")
+
+    def _save_route_replacement(self, routes, folder):
+        with self.lock:
+            previous = self.routes, self.saved, self.result_project
+            try:
+                self.routes = routes
+                self.save_project(folder)
+            except Exception:
+                self.routes, self.saved, self.result_project = previous
+                raise
+
+    def do_convert_v3(self, args):
+        if self.stage != "edit" or not self._legacy_routes():
+            raise ValueError("当前没有需要转换的旧规则工程")
+        if getattr(self, "environment_dirty", False):
+            raise ValueError("环境已变更，请返回模型与规格重新规划")
+        from v3_geometry import preflight_config
+        config = with_specs(self.config, {p.pipe_id: p.pipe_spec for p in self.config.pipes})
+        preflight_config(config)
+        models = self._load_collision_models(config, self.space_path)
+        if any(p.pipe_id not in models for p in config.pipes):
+            raise ValueError("缺少环境规划空间，无法转换复核；请返回模型与规格重新规划")
+        pipes = {p.pipe_id: p for p in config.pipes}
+        updated = [refresh_route(copy.deepcopy(r), pipes[r["pipe_id"]], hose_entry(r, pipes[r["pipe_id"]]),
+                                 models[r["pipe_id"]]) for r in self.routes]
+        for route in updated:
+            route.pop("legacy_readonly", None)
+        check_pairs(updated, config)
+        self._require_valid_routes(updated)
+        draft = copy.deepcopy(self._draft())
+        for row in draft["pipes"]:
+            pipe = pipes.get(row["pipe_id"])
+            if pipe is not None:
+                row["config"] = config_payload(RunConfig((pipe,)))["pipes"][0]
+        with self.lock:
+            previous = self.config, self.models_by_pipe, self.endpoint_draft
+            try:
+                self.config, self.models_by_pipe = config, models
+                self.endpoint_draft = draft
+                self._save_route_replacement(updated, OUTPUT / "sessions" / ("converted_v3_"+stamp()))
+            except Exception:
+                self.config, self.models_by_pipe, self.endpoint_draft = previous
+                raise
+        return {"message": "已生成独立 v3 工程并完成硬约束复核；原工程与输出保留。胶管半径现统一严格大于实际外径的 3 倍。"}
 
     def _load_collision_models(self, config, space_path):
         if not space_path:
@@ -647,6 +711,8 @@ class Workbench:
         selections = {p.pipe_id: args.get("specs", {}).get(p.pipe_id, p.pipe_spec) for p in base_config.pipes}
         edits = {key: value for key, value in args.get("parameters", {}).items() if key in selected_ids}
         config = with_specs(base_config, selections, edits)
+        from v3_geometry import preflight_config
+        preflight_config(config)
         for pipe in config.pipes:
             for entry in pipe.pipe_segments:
                 if float(entry.get("hose_length_mm", 100)) < 100 or float(entry.get("min_length_mm", 100)) < 100:
@@ -707,13 +773,15 @@ class Workbench:
             raise ValueError(f"规划结果与本次勾选的管路不一致。结果已保留：{run_dir}")
         if any(not r.get("segments") or r.get("diagnostic_only") for r in routes):
             raise ValueError(f"部分管路未生成可编辑工程曲线。结果已保留：{run_dir}。请检查失败原因。")
-        space_path = str(run_dir / "planning_space.json")
+        space_path = str(reuse_space_json or run_dir / "planning_space.json")
         models_by_pipe = self._load_collision_models(config, space_path)
         lookup = {p.pipe_id: p for p in config.pipes}
         updated = [refresh_route(r, lookup[r["pipe_id"]], hose_entry(r, lookup[r["pipe_id"]]),
                     models_by_pipe[r["pipe_id"]]) for r in routes]
         check_pairs(updated, config)
+        self._require_valid_routes(updated)
         self.config, self.routes, self.stage = config, updated, "edit"
+        self.legacy_readonly = False
         self.endpoint_draft = draft
         self.space_path, self.models_by_pipe = space_path, models_by_pipe
         self.environment_dirty = False
@@ -739,6 +807,7 @@ class Workbench:
                                     "total": manifest["pipe_count"]}
 
     def do_edit(self, args):
+        self._require_v3()
         if getattr(self, "environment_dirty", False):
             raise ValueError("环境已变更，请重新生成规划后微调")
         if self.stage != "edit":
@@ -751,8 +820,8 @@ class Workbench:
         check_pairs(updated, self.config)
         # Commit only after all geometry operations finish. Failed edits cannot
         # leave a half-updated route, hose or stale other-pipe clearance report.
-        self.routes = updated
-        self.save_project(OUTPUT / "sessions" / ("edit_"+stamp()))
+        self._require_valid_routes(updated)
+        self._save_route_replacement(updated, OUTPUT / "sessions" / ("edit_"+stamp()))
         return {"message": "修改已应用，约束警告已更新"}
 
     def _candidate_view(self):
@@ -760,13 +829,23 @@ class Workbench:
         if not candidate:
             return None
         pipe = next(p for p in self.config.pipes if p.pipe_id == candidate["pipe_id"])
-        return {"route": route_view(candidate, pipe), "report": candidate["optimization_report"]}
+        return {"route": route_view(candidate, pipe), "report": candidate["optimization_report"],
+                "source_edit": candidate.get("optimization_source_edit")}
 
     def do_optimize(self, args):
+        self._require_v3()
         if self.stage != "edit" or getattr(self, "environment_dirty", False):
             raise ValueError("请先生成与当前环境对应的工程路线")
         route = next(r for r in self.routes if r["pipe_id"] == args["pipe_id"])
         pipe = next(p for p in self.config.pipes if p.pipe_id == args["pipe_id"])
+        source_version = route_version(route)
+        draft = args.get("edit")
+        if draft is not None:
+            if draft.get("kind") != "batch":
+                raise ValueError("局部优化只接收管路途径点草稿")
+            from .editing import apply_waypoints
+            route = apply_waypoints(route, pipe, draft)
+            route = refresh_route(route, pipe, hose_entry(route, pipe), self.models_by_pipe.get(pipe.pipe_id))
         def progress(message):
             with self.lock:
                 self.job["progress"] = {"message": message}
@@ -775,7 +854,9 @@ class Workbench:
                                    self.config, args.get("settings"), self.cancel_optimization.is_set, progress)
         if self.cancel_optimization.is_set():
             raise ValueError("已取消局部优化，原路线保留")
-        candidate["optimization_source_version"] = route_version(route)
+        candidate["optimization_source_version"] = source_version
+        if draft is not None:
+            candidate["optimization_source_edit"] = copy.deepcopy(draft)
         self.optimization_candidate = candidate
         report = candidate["optimization_report"]
         relaxed = report["settings_relaxed"]
@@ -789,20 +870,23 @@ class Workbench:
         return {"message": message}
 
     def do_accept_optimization(self, args):
+        self._require_v3()
         candidate = getattr(self, "optimization_candidate", None)
         if candidate is None or getattr(self, "environment_dirty", False):
             raise ValueError("没有可接受的优化候选")
         current = next(r for r in self.routes if r["pipe_id"] == candidate["pipe_id"])
         if route_version(current) != candidate["optimization_source_version"]:
             raise ValueError("路线已改变，请重新优化")
-        updated = [copy.deepcopy(candidate if r is current else r) for r in self.routes]
+        if candidate.get("optimization_source_edit") is not None and args.get("edit") != candidate["optimization_source_edit"]:
+            raise ValueError("编辑草稿已改变，请重新优化；原路线和草稿保留")
+        pipe = next(p for p in self.config.pipes if p.pipe_id == candidate["pipe_id"])
+        checked = refresh_route(copy.deepcopy(candidate), pipe, hose_entry(candidate, pipe),
+                                self.models_by_pipe.get(pipe.pipe_id))
+        updated = [copy.deepcopy(checked if r is current else r) for r in self.routes]
         check_pairs(updated, self.config)
-        chosen = next(r for r in updated if r["pipe_id"] == candidate["pipe_id"])
-        if not chosen["formal_valid"] or not chosen["exportable"]:
-            raise ValueError("候选校核未通过，原路线保留")
-        self.routes = updated
+        self._require_valid_routes(updated)
+        self._save_route_replacement(updated, OUTPUT / "sessions" / ("optimized_"+stamp()))
         self.optimization_candidate = None
-        self.save_project(OUTPUT / "sessions" / ("optimized_"+stamp()))
         return {"message": "已接受局部优化，并保存路线与成本清单"}
 
     def do_discard_optimization(self, args):
@@ -831,7 +915,9 @@ class Workbench:
             route["route_version"] = route_version(route)
         prices = getattr(self, "prices", default_prices())
         project = {"config": config_payload(self.config), "model_dir": str(self.model_dir),
-                   "schema_version": "2.4", "prices": copy.deepcopy(prices), "endpoint_draft": copy.deepcopy(self._draft()),
+                   "schema_version": "2.4" if self._legacy_routes() else "3.0",
+                   "constraint_version": "legacy" if self._legacy_routes() else "v3",
+                   "prices": copy.deepcopy(prices), "endpoint_draft": copy.deepcopy(self._draft()),
                    "point_source": self.point_source,
                    "part_rules": self._environment_rules() if hasattr(self, "models") else {},
                    "environment_signature": input_signature(self.model_dir),
@@ -846,6 +932,7 @@ class Workbench:
         return folder
 
     def do_export(self, args):
+        self._require_v3()
         if getattr(self, "environment_dirty", False):
             raise ValueError("环境零件或约束已变更，请重新生成规划")
         if not self.routes or any(not r.get("exportable") for r in self.routes):
@@ -938,7 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                 app.cancel_optimization.set()
                 return self.json({"message": "正在取消优化"})
             if action not in {"catia_sources", "import_catia", "choose_model", "choose_model_selection", "add_part", "update_part",
-                              "update_part_rule", "open_project", "configure", "resume_result", "plan",
+                              "update_part_rule", "open_project", "configure", "resume_result", "plan", "convert_v3",
                               "edit", "export", "show_folder", "reference_sources", "reference_import",
                               "update_draft", "save_draft", "optimize", "accept_optimization",
                               "discard_optimization", "prices", "cost_export"}:

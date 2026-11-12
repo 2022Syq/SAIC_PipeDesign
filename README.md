@@ -7,13 +7,16 @@ This project generates candidate exhaust pipe routes inside an automotive chassi
 双击 `启动管路工作台.cmd`，在浏览器中完成模型与端点读取、规格选择、环境零件约束、自动规划、
 管路与胶管拖动微调，以及 CATPart 导出。使用方法和验证边界见 [工作台说明](pipe_ui/README.md)。
 
+v3 增加原生平面胶管 Spline、严格 `R > 3 × OD`、三类空心管状组件及参数表总弯数。
+实现与实际验证范围见 [v3 实施与验证记录](doc/v3_实施与验证记录.md)，硬约束和警告见 [工艺清单](doc/v3_工艺约束补充与判定清单.md)。
+
 The workflow has these stages:
 
 1. `upload.py` converts uploaded CATIA Part files under `upload/` to IGES files under `base/`.
 2. `main1.py` slices CAD chassis components and builds the planning space.
 3. `main2.py` runs bidirectional route search and exports candidate guide paths.
-4. `main3.py` converts guide paths into engineering-style pipe candidates made from straight lines and tangent arcs, then exports an interactive HTML viewer.
-5. `main4.py` creates a CATIA CATPart from one engineered pipe route using line and arc centerline segments.
+4. `main3.py` converts guide paths into metal lines/arcs, straight sleeves and certified planar hose splines, then checks the final material geometry.
+5. `main4.py` creates hollow CATIA components with native hose splines and independently audits the saved geometry.
 6. `main_point.py` measures four CATIA helper points for route endpoint settings.
 
 `multi_pipeline.py` is the canonical command-line entry point for multi-pipe planning. It reads a measured-point JSON and pipe configuration, keeps one accepted route per pipe, applies GUADIAN and double-clamp constraints, and writes route JSON/HTML plus CATIA parts when enabled. The engineer workbench uses this same runner through `pipe_ui/plan_worker.py`.

@@ -38,7 +38,7 @@ def config_for(count=1):
         "pipe_id": f"P{i + 1}", "pipe_spec": "metal_9",
         "start": [0, 50 * i, 0], "goal": [600, 50 * i, 0],
         "start_dir": [20, 50 * i, 0], "goal_dir": [620, 50 * i, 0],
-        "required_clearance": 2, "engineering_parameters": {"metal_wall_thickness": 1.3},
+        "required_clearance": 2, "engineering_parameters": {"metal_wall_thickness": 1.3, "metal_inner_diameter": 6.4},
     } for i in range(count)]})
 
 
@@ -104,8 +104,8 @@ def worker_boundary(monkeypatch, app, *, invalid_routes=None):
         return SimpleNamespace(returncode=0, poll=lambda: 0)
 
     def refreshed(route, _pipe, _entry, _model=None):
-        return {**route, "geometry_report": {"valid": True},
-                "protected_waypoint_geometry": {"valid": True}, "exportable": True}
+        return {**route, "constraint_version": "v3", "geometry_report": {"valid": True},
+                "protected_waypoint_geometry": {"valid": True}, "formal_valid": True, "exportable": True}
 
     monkeypatch.setattr(app_module.subprocess, "Popen", launch)
     monkeypatch.setattr(app_module, "refresh_route", refreshed)
@@ -242,7 +242,8 @@ def test_plan_worker_receives_exact_enabled_subset_and_saves_disabled_drafts(wor
             row["goal_direction"] = None
     captured = worker_boundary(monkeypatch, workbench)
     specs = {f"P{i + 1}": "metal_12" for i in selection}
-    parameters = {f"P{i + 1}": {"metal_bend_radius_minimum": 25, "required_clearance": 3} for i in selection}
+    parameters = {f"P{i + 1}": {"metal_bend_radius_minimum": 25, "required_clearance": 3,
+                                "metal_inner_diameter": 9.4} for i in selection}
     workbench.do_plan({"draft": local, "specs": specs, "parameters": parameters})
     expected = [f"P{i + 1}" for i in selection]
     assert [p["pipe_id"] for p in captured["config"]["pipes"]] == expected

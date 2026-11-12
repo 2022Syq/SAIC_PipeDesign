@@ -5,7 +5,7 @@ function readEditSettings(){
   if(Object.values(settings).some(v=>!Number.isFinite(v)||v<=0)||settings.influence_mm<30||settings.influence_mm>2000)throw Error("请输入有效的编辑参数，影响范围为 30–2000 mm");
   return settings;
 }
-function draftKey(){const r=state.routes[selected];return r?`pipe-v24:${r.pipe_id}:${r.route_version}`:null;}
+function draftKey(){const r=state.routes[selected];return r&&!state.legacy_readonly?`pipe-v3:${r.pipe_id}:${r.route_version}`:null;}
 function clearEditStorage(){const key=draftKey();if(key)localStorage.removeItem(key);}
 function persistEditDraft(){
   try{const key=draftKey();if(key&&pending)localStorage.setItem(key,JSON.stringify({pending,undo:editUndo,settings:readEditSettings()}));}
@@ -86,16 +86,18 @@ function renderWaypointList(){
   });
 }
 function candidateComponents(index){const c=state.optimization_candidate;return c&&$("showCandidate").checked&&c.route.pipe_id===state.routes[index].pipe_id?c.route.components:null;}
+function optimizationDraft(){return pending?.kind==="batch"?{...pending,settings:readEditSettings()}:null;}
+function candidateMatchesDraft(){try{const edit=state.optimization_candidate?.source_edit;return edit?JSON.stringify(edit)===JSON.stringify(optimizationDraft()):!pending;}catch{return false;}}
 function renderV24Controls(){
   const route=state.routes[selected],key=route?route.pipe_id+":"+route.route_version:"";
   if(key!==lastEditPipe&&!pending){lastEditPipe=key;const options=route?.edit_settings||{};$("influence").value=options.influence_mm||200;$("waypointTolerance").value=options.tolerance_mm||0.1;$("maxDeviation").value=options.max_deviation_mm||10;offerDraftRecovery();}
   $("undoEdit").disabled=busy||!editUndo.length;
   for(const id of ["waypointTolerance","maxDeviation","resetEditSettings"])$(id).disabled=busy;
-  $("optimizationPanel").hidden=state.stage!=="edit";
-  $("optimizeRoute").disabled=busy||!!pending||!route?.editor_waypoints?.length;
+  $("optimizationPanel").hidden=state.stage!=="edit"||!!state.legacy_readonly;
+  $("optimizeRoute").disabled=busy||!!state.legacy_readonly||(!!pending&&pending.kind!=="batch")||!(route?.editor_waypoints?.length||pending?.points?.length);
   $("cancelOptimization").hidden=!(busy&&activeAction==="optimize");
   $("optimizationCandidate").hidden=!state.optimization_candidate;
-  for(const id of ["acceptOptimization","discardOptimization"])$(id).disabled=busy||!!pending;
+  $("acceptOptimization").disabled=busy||!candidateMatchesDraft();$("discardOptimization").disabled=busy;
   const report=state.optimization_candidate?.report;
   if(report){
     const names={tolerance_mm:"途径点容差",max_deviation_mm:"额外偏移",influence_mm:"影响范围"};
@@ -109,7 +111,7 @@ function renderV24Controls(){
 function renderCostTables(){
   const box=$("costTables");box.replaceChildren();const costs=state.costs;if(!costs)return;
   box.append(element("p",`已定价小计 ¥${costs.subtotal.toFixed(2)} · ${costs.total===null?"存在待定项，暂无完整合计":`完整估算合计 ¥${costs.total.toFixed(2)}`} · 报价版本 ${costs.price_version}`));
-  const sheets=[["材料参数",costs.materials,[["pipe_id","管路"],["component","组件"],["material","材料"],["spec","规格"],["outer_diameter","外径 mm"],["inner_diameter","内径 mm"],["wall_thickness","壁厚 mm"],["length_mm","长度 mm"],["minimum_bend_radius","最低弯曲半径 mm"]]],
+  const sheets=[["材料参数",costs.materials,[["pipe_id","管路"],["component","组件"],["material","材料"],["spec","规格"],["outer_diameter","外径 mm"],["inner_diameter","内径 mm"],["wall_thickness","壁厚 mm"],["length_mm","长度 mm"],["minimum_bend_radius","弯曲半径边界 mm"],["radius_rule","半径判定规则"]]],
     ["成本明细",costs.details,[["pipe_id","管路"],["label","项目"],["quantity","计费数量"],["unit","单位"],["price","单价"],["amount","金额"],["status","状态"]]],
     ["单管汇总",costs.summary,[["pipe_id","管路"],["route_version","路线版本"],["subtotal","已定价小计"],["total","完整合计"],["formal_valid","正式有效"],["unresolved","待定项"]]]];
   for(const [title,rows,columns]of sheets){box.append(element("h3",title));const wrap=element("div",undefined,"table-scroll"),table=element("table"),head=element("tr");for(const[,label]of columns)head.append(element("th",label));table.append(head);for(const r of rows){const row=element("tr");for(const[key]of columns)row.append(element("td",r[key]===null||r[key]===undefined?"未提供/待确认":typeof r[key]==="number"?r[key].toFixed(2):String(r[key])));table.append(row);}wrap.append(table);box.append(wrap);}
@@ -129,10 +131,10 @@ function bindV24Controls(){
   $("resetEditSettings").onclick=()=>{$("influence").value=200;$("waypointTolerance").value=0.1;$("maxDeviation").value=10;updateBatchPreview();persistEditDraft();schedule();};
   $("restoreEditDraft").onclick=()=>{try{const data=JSON.parse(localStorage.getItem(draftKey()));pending=data.pending;editUndo=data.undo||[];$("influence").value=data.settings.influence_mm;$("waypointTolerance").value=data.settings.tolerance_mm;$("maxDeviation").value=data.settings.max_deviation_mm;updateBatchPreview();$("draftRecovery").hidden=true;renderControls();schedule();}catch(error){setStatus("草稿恢复失败："+error.message,"error");}};
   $("dropEditDraft").onclick=()=>{clearEditStorage();offerDraftRecovery();};
-  $("optimizeRoute").onclick=()=>{try{job("optimize",{pipe_id:state.routes[selected].pipe_id,settings:readEditSettings()},"正在局部优化，原路线保持，可随时取消…");}catch(error){setStatus(error.message,"error");}};
+  $("optimizeRoute").onclick=()=>{try{job("optimize",{pipe_id:state.routes[selected].pipe_id,settings:readEditSettings(),edit:optimizationDraft()},"正在局部优化，原路线保持，可随时取消…");}catch(error){setStatus(error.message,"error");}};
   $("cancelOptimization").onclick=()=>request("/api/cancel_optimization",{}).catch(error=>setStatus(error.message,"error"));
   $("showCandidate").onchange=schedule;
-  $("acceptOptimization").onclick=()=>job("accept_optimization");$("discardOptimization").onclick=()=>job("discard_optimization");
+  $("acceptOptimization").onclick=()=>job("accept_optimization",{edit:optimizationDraft()});$("discardOptimization").onclick=()=>job("discard_optimization");
   $("costPreview").onclick=()=>{priceDraft=structuredClone(state.prices);renderPriceEditor();renderCostTables();$("costDialog").showModal();};
   $("closeCosts").onclick=()=>$("costDialog").close();
   $("addPrice").onclick=()=>{priceDraft.rows.push({key:"extra_"+Date.now(),label:"附加项目",unit:"件",price:null,estimated:true});renderPriceEditor();};

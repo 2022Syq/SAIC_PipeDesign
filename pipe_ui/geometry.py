@@ -5,7 +5,8 @@ from __future__ import annotations
 """Local CAD-compatible editing: exact source curves and adaptive tangent biarcs.
 
 Only the selected interval is replaced. No global control-point search is used.
-All lengths are mm; source splines retain their existing sampled representation.
+All lengths are mm. v3 splines use their exact Bernstein control points;
+legacy sampled splines remain viewable but cannot become certified geometry.
 """
 
 
@@ -19,6 +20,7 @@ import time
 import numpy as np
 
 import settings as config
+import hose_spline
 
 
 def unit(v):
@@ -48,9 +50,13 @@ class Piece:
             self.length = float(np.linalg.norm(self.end - self.start))
             self.direction = unit(self.end - self.start)
         elif self.kind == "spline":
-            self.points = np.asarray(segment["points"], dtype=float)
-            self.marks = np.r_[0., np.cumsum(np.linalg.norm(np.diff(self.points, axis=0), axis=1))]
-            self.length = float(self.marks[-1])
+            self.exact_spline = hose_spline.is_exact_spline(segment)
+            if self.exact_spline:
+                self.length = hose_spline.arc_length(segment)
+            else:
+                self.points = np.asarray(segment["points"], dtype=float)
+                self.marks = np.r_[0., np.cumsum(np.linalg.norm(np.diff(self.points, axis=0), axis=1))]
+                self.length = float(self.marks[-1])
         else:
             raise ValueError(f"编辑器不支持的线段类型：{self.kind}")
         if self.length <= 1e-8:
@@ -65,6 +71,9 @@ class Piece:
             return point, tangent
         if self.kind == "line":
             return self.start + s*self.direction, self.direction
+        if self.exact_spline:
+            parameter = hose_spline.parameter_at_length(self.segment, s)
+            return hose_spline.evaluate(self.segment, parameter), unit(hose_spline.derivatives(self.segment, parameter)[0])
         i = min(len(self.points)-2, max(0, np.searchsorted(self.marks, s, side="right")-1))
         direction = unit(self.points[i+1]-self.points[i])
         return self.points[i] + (s-self.marks[i])*direction, direction
@@ -77,6 +86,10 @@ class Piece:
         if self.kind == "arc":
             result["angle_deg"] = math.degrees((high-low)/self.radius)
         elif self.kind == "spline":
+            if self.exact_spline:
+                return hose_spline.clip(self.segment,
+                                        hose_spline.parameter_at_length(self.segment, low),
+                                        hose_spline.parameter_at_length(self.segment, high))
             marks = [low, *self.marks[(self.marks > low) & (self.marks < high)], high]
             result["points"] = [self.at(s)[0].tolist() for s in marks]
         return result
@@ -103,11 +116,11 @@ class RouteCurve:
         protection = float(config.JOINT_ENDPOINT_TANGENT_LENGTH)
         left, right = protection, self.length-protection
         for i, piece in enumerate(self.pieces):
-            if piece.kind != "spline":
+            if piece.kind != "spline" or piece.exact_spline:
                 break
             left = max(left, float(self.marks[i+1]))
         for i in range(len(self.pieces)-1, -1, -1):
-            if self.pieces[i].kind != "spline":
+            if self.pieces[i].kind != "spline" or self.pieces[i].exact_spline:
                 break
             right = min(right, float(self.marks[i]))
         return left, right
@@ -117,8 +130,15 @@ class RouteCurve:
         arc_step_deg = float(arc_step_deg)
         if not math.isfinite(step) or step <= 0 or not math.isfinite(arc_step_deg) or arc_step_deg <= 0:
             raise ValueError("曲线采样间距和圆弧角度步长必须为正数")
-        values = [0.]
+        values, points = [0.], [self.pieces[0].start]
         for i, piece in enumerate(self.pieces):
+            if piece.kind == "spline" and piece.exact_spline:
+                envelope = hose_spline.sample_with_parameters(piece.segment, step, .01)
+                parameters = envelope["parameters"][1:]
+                local = [hose_spline.arc_length(piece.segment, 0., t) for t in parameters]
+                values.extend((np.asarray(local)+self.marks[i]).tolist())
+                points.extend(envelope["points"][1:])
+                continue
             count = max(1, int(math.ceil(piece.length/step)))
             # Keep endpoint attachment edges intact: their exit validation is
             # defined on the whole first/last edge, not a new 5 mm fragment.
@@ -127,10 +147,11 @@ class RouteCurve:
             if piece.kind == "arc":
                 count = max(count, int(math.ceil(math.degrees(piece.angle)/arc_step_deg)))
             local = np.linspace(0, piece.length, count+1)
-            if piece.kind == "spline":
+            if piece.kind == "spline" and not piece.exact_spline:
                 local = piece.marks
             values.extend((local[1:]+self.marks[i]).tolist())
-        return np.array([self.at(s)[0] for s in values]), np.asarray(values)
+            points.extend(piece.at(s)[0] for s in local[1:])
+        return np.asarray(points), np.asarray(values)
 
     def clip(self, low, high):
         segments = []
@@ -168,7 +189,7 @@ def deformation(curve, station, delta, influence):
             high = min(high, start)
     if station-low <= 5 or high-station <= 5:
         raise ValueError("选点过于靠近固定区域，请选择更远的位置")
-    if any(p.kind == "spline" and curve.marks[i] < high and curve.marks[i+1] > low
+    if any(p.kind == "spline" and not p.exact_spline and curve.marks[i] < high and curve.marks[i+1] > low
            for i, p in enumerate(curve.pieces)):
         raise ValueError("修改范围包含无法精确重建的中间样条，请缩小影响范围或选择直线、圆弧段")
 
@@ -231,6 +252,11 @@ def point_distance(point, pieces):
     for p in pieces:
         if p.kind == "line":
             s = np.clip(np.dot(point-p.start, p.direction), 0, p.length)
+        elif p.kind == "spline":
+            if not p.exact_spline:
+                raise ValueError("旧采样样条不能用于 v3 精确投影校核")
+            best = min(best, hose_spline.project_point(p.segment, point)[0])
+            continue
         else:
             v = point-p.center
             s = np.clip(math.atan2(np.dot(v,p.v), np.dot(v,p.u)), 0, p.angle)*p.radius
@@ -292,7 +318,8 @@ def fit_deformation(curve, low, high, evaluate, targets, tolerance=.1, deadline=
     # must not conceal a kink in the geometry exported to CAD.
     check = RouteCurve(joined)
     for i, (a,b) in enumerate(zip(check.pieces,check.pieces[1:])):
-        if a.kind == "spline" or b.kind == "spline":
+        if ((a.kind == "spline" and not a.exact_spline)
+                or (b.kind == "spline" and not b.exact_spline)):
             continue  # existing sampled endpoint spline has no analytic tangent
         cosine = np.clip(np.dot(a.at(a.length)[1],b.at(0)[1]),-1.,1.)
         if math.degrees(math.acos(cosine)) > .1:

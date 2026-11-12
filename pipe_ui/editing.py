@@ -36,6 +36,13 @@ def project_exact(curve, point):
             v = point-p.center
             angle = math.atan2(np.dot(v, p.v), np.dot(v, p.u)) % (2*math.pi)
             s = float(np.clip(angle, 0, p.angle)*p.radius)
+        elif p.kind == "spline":
+            from hose_spline import project_point, arc_length
+            error, parameter = project_point(p.segment, point)
+            item = (error, float(curve.marks[i]+arc_length(p.segment, 0., parameter)))
+            if item < best:
+                best = item
+            continue
         else:
             raise ValueError("编辑途径点需要真实直线/圆弧")
         for distance in (0., s, p.length):
@@ -391,18 +398,28 @@ def optimize_route(route, pipe, model, all_routes, config, options, cancelled, p
                              edit_settings={**requested, "tolerance_mm": stage["tolerance_mm"],
                                             "max_deviation_mm": stage["max_deviation_mm"]})
             candidate["editor_waypoint_report"] = waypoint_report(candidate)
-            candidate = refresh_route(candidate, pipe, hose_entry(route, pipe), model)
+            try:
+                candidate = refresh_route(candidate, pipe, hose_entry(route, pipe), model)
+            except ValueError as exc:
+                reasons.append(str(exc))
+                continue
             paired = [candidate if item["pipe_id"] == pipe.pipe_id else copy.deepcopy(item) for item in all_routes]
             check_pairs(paired, config)
             candidate = next(item for item in paired if item["pipe_id"] == pipe.pipe_id)
             if candidate["formal_valid"] and candidate["exportable"] and candidate["editor_waypoint_report"]["valid"]:
+                bounded, final_deviation = bounded_deviation(RouteCurve(candidate["segments"]), source,
+                                                             stage["max_deviation_mm"])
+                if not bounded:
+                    reasons.append("最终胶管替换后超出本轮优化偏移范围")
+                    continue
+                deviation = final_deviation
                 all_warning_count = len(warnings_for(candidate))
                 if all_warning_count > baseline_warning_count:
                     continue
                 rank = (len(_path_issues(candidate)), all_warning_count, _warning_penalty(candidate),
                         stage_index, deviation, bends, RouteCurve(segments).length)
                 if stage_best is None or rank < stage_best[0]:
-                    stage_best = (rank, candidate, segments, bounds, radius, deviation, stage)
+                    stage_best = (rank, candidate, candidate["segments"], bounds, radius, deviation, stage)
                 continue
             reasons.extend(str(item.get("rule")) for item in candidate.get("constraint_report", {}).get("hard_failures", []))
             if candidate.get("hard_conflicts") or candidate.get("inter_pipe_conflicts"):

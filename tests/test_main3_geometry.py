@@ -445,7 +445,11 @@ class EngineeringGeometryTests(unittest.TestCase):
             )
             layouts.append(layout)
             self.assertAlmostEqual(layout["path_length_mm"], exact_length)
-            self.assertAlmostEqual(layout["position_s_mm"], exact_length / 2.)
+            # V3 may slide the assembly to a straight sleeve-compatible region;
+            # the choice must still be independent of display sampling.
+            self.assertTrue(layout["valid"])
+            self.assertTrue(all(all(s["type"] == "line" for s in c["segments"])
+                                for c in layout["components"] if c["kind"] == "sleeve"))
             components = main3.build_component_geometry(sampled, segments, layout, 8)
             outputs.append(components)
             self.assertEqual(components[0]["segments"][0]["start"], segments[0]["start"])

@@ -17,7 +17,15 @@ from pipe_ui.geometry import RouteCurve
 from main4 import create_catia_part
 
 
-def straight_pipe(pipe_id="A", y=0, guardian=False):
+def open_model():
+    from main2 import DualSectionModel
+    from shapely.geometry import box
+    return DualSectionModel(
+        [{"axis":"x","value":0.,"polys":[box(-2000,-2000,2000,2000)],"raw":{}}],
+        [{"axis":"y","value":0.,"polys":[box(-2000,-2000,2000,2000)],"raw":{}}])
+
+
+def straight_pipe(pipe_id="A", y=0, guardian=False, model=None):
     pipe = PipeInstance.from_dict(dict(pipe_id=pipe_id, pipe_spec="metal_9",
         start=[0,y,0], goal=[600,y,0], start_dir=[10,y,0], goal_dir=[610,y,0],
         required_hangers=[dict(name="GUADIAN_01#1", point=[300,y,0])] if guardian else [],
@@ -26,7 +34,18 @@ def straight_pipe(pipe_id="A", y=0, guardian=False):
                 dict(type="line", start=[300,y,0], end=[600,y,0])]
     route = dict(pipe_id=pipe_id, name=pipe_id, segments=segments)
     entry = {**default_hose("metal_9"), "position_s_mm": 450.}
-    return pipe, refresh_route(route, pipe, entry)
+    return pipe, refresh_route(route, pipe, entry, model)
+
+
+def curved_hose_pipe(model=None):
+    pipe = PipeInstance.from_dict(dict(pipe_id="A", pipe_spec="metal_9",
+        start=[0,0,0], goal=[300,300,0], start_dir=[10,0,0], goal_dir=[300,310,0],
+        pipe_segments=[default_hose("metal_9")]))
+    segments = [dict(type="line",start=[0,0,0],end=[200,0,0]),
+                dict(type="arc",start=[200,0,0],end=[300,100,0],center=[200,100,0],radius=100.,angle_deg=90.),
+                dict(type="line",start=[300,100,0],end=[300,300,0])]
+    entry = {**default_hose("metal_9"), "position_s_mm": 200+25*math.pi, "hose_length_mm": 50*math.pi}
+    return pipe, refresh_route(dict(pipe_id="A",segments=segments),pipe,entry,model)
 
 
 class PipeUiTests(unittest.TestCase):
@@ -45,6 +64,7 @@ class PipeUiTests(unittest.TestCase):
         pipe, _ = straight_pipe()
         config = with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {
             "metal_outer_diameter": 10,
+            "metal_inner_diameter": 7.5,
             "metal_bend_radius_minimum": 18,
             "bend_angle_minimum": 8,
             "required_clearance": 2,
@@ -75,11 +95,17 @@ class PipeUiTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {key: value}})
 
-    def test_radius_overrides_cannot_reduce_saaa_minimums(self):
+    def test_metal_saaa_radius_and_hose_strict_3d_are_separate(self):
         pipe, _ = straight_pipe()
-        for key, value in (("metal_bend_radius_minimum", 14), ("hose_bend_radius_minimum", 49)):
-            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "SAAA"):
-                with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {key: value}})
+        with self.assertRaisesRegex(ValueError, "SAAA"):
+            with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {"metal_bend_radius_minimum": 14}})
+        for key in ("hose_bend_radius_minimum", "hose_bend_radius_recommended"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "不支持.*"+key):
+                with_specs(RunConfig((pipe,)), {"A": "metal_9"}, {"A": {key: 999}})
+        from v3_geometry import effective_specs
+        specs = effective_specs("metal_9", "hose_8DE3", {"hose_outer_diameter":16.,
+            "hose_inner_diameter":10., "hose_wall_thickness":3., "hose_bend_radius_minimum":999.})
+        self.assertEqual(specs["hose_8DE3"]["minimum_bend_radius"],48.)
 
     def test_refresh_replaces_stale_maximum_bend_limit_for_cad_export(self):
         pipe, route = straight_pipe()
@@ -100,21 +126,22 @@ class PipeUiTests(unittest.TestCase):
 
     def test_display_sampling_is_sparser_than_collision_sampling(self):
         pipe = PipeInstance.from_dict(dict(pipe_id="A", pipe_spec="metal_9",
-            start=[0, 0, 0], goal=[50, 150, 0], start_dir=[10, 0, 0], goal_dir=[50, 160, 0],
+            start=[-100, 0, 0], goal=[50, 450, 0], start_dir=[-90, 0, 0], goal_dir=[50, 460, 0],
             required_hangers=[], pipe_segments=[default_hose("metal_9")]))
         segments = [
+            dict(type="line", start=[-100,0,0], end=[0,0,0]),
             dict(type="arc", center=[0, 50, 0], radius=50., angle_deg=90.,
                  start=[0, 0, 0], end=[50, 50, 0]),
-            dict(type="line", start=[50, 50, 0], end=[50, 150, 0]),
+            dict(type="line", start=[50, 50, 0], end=[50, 450, 0]),
         ]
         route = {"pipe_id": "A", "name": "A", "segments": segments}
-        entry = {**default_hose("metal_9"), "position_s_mm": 90., "hose_length_mm": 30.}
+        entry = {**default_hose("metal_9"), "position_s_mm": 350., "hose_length_mm": 120.}
         checked = refresh_route(route, pipe, entry)
         view = route_view(checked, pipe)
         self.assertLess(len(view["path"]), len(checked["collision_path"]))
-        self.assertEqual(len(checked["collision_path"]), len(RouteCurve(segments).sample(8., 2.)[0]))
+        self.assertEqual(len(checked["collision_path"]), len(RouteCurve(checked["segments"]).sample(8., 2.)[0]))
         self.assertEqual(checked["engineered_path"], checked["collision_path"])
-        self.assertEqual(len(view["path"]), len(RouteCurve(segments).sample(8., 4.)[0]))
+        self.assertEqual(len(view["path"]), len(RouteCurve(checked["segments"]).sample(8., 4.)[0]))
         for component in checked["component_segments"]:
             np.testing.assert_allclose(component["path"][0], component["segments"][0]["start"], atol=1e-10)
             np.testing.assert_allclose(component["path"][-1], component["segments"][-1]["end"], atol=1e-10)
@@ -283,6 +310,7 @@ class PipeUiTests(unittest.TestCase):
         from pipe_ui.app import Workbench
         from pipe_ui.engineering import config_payload
         pipe,route=straight_pipe()
+        route["constraint_version"] = "v3"
         app=Workbench.__new__(Workbench)
         app.config=RunConfig((pipe,));app.routes=[route];app.stage="edit"
         app.space_path="original-space.json";app.models_by_pipe={"A":"original-model"}
@@ -307,7 +335,11 @@ class PipeUiTests(unittest.TestCase):
         self.assertTrue(changed["protected_waypoint_geometry"]["valid"])
         self.assertLess(RouteCurve(changed["segments"]).at(0)[0].dot([1,0,0]), 1e-6)
         self.assertEqual(changed["segments"][-1]["end"], [600,0,0])
-        self.assertAlmostEqual(hose_entry(changed,pipe)["position_s_mm"],450)
+        before_hose = next(c for c in route["component_segments"] if c["kind"]=="hose")
+        after_hose = next(c for c in changed["component_segments"] if c["kind"]=="hose")
+        self.assertEqual(after_hose["segments"],before_hose["segments"])
+        self.assertAlmostEqual(hose_entry(changed,pipe)["position_s_mm"],
+            450+changed["engineered_length"]-route["engineered_length"])
         self.assertGreater(changed["engineered_length"],route["engineered_length"])
         self.assertEqual(fixed_intervals(route,pipe),[[285,315]])
         # The complete frozen interval remains on the same straight line.
@@ -324,41 +356,70 @@ class PipeUiTests(unittest.TestCase):
 
     def test_hose_resize_and_slide_preserves_sleeve_lengths(self):
         pipe,route=straight_pipe()
-        changed=edit_route(route,pipe,dict(kind="hose",center=400,length=80,sleeve_length_mm=999))
+        changed=edit_route(route,pipe,dict(kind="hose",center=440,length=180,sleeve_length_mm=999))
         parts=[p for p in changed["component_segments"] if p["kind"]!="aluminum"]
         self.assertEqual([(p["kind"],p["start_s"],p["end_s"]) for p in parts],
-                         [("sleeve",330,360),("hose",360,440),("sleeve",440,470)])
+                         [("sleeve",320,350),("hose",350,530),("sleeve",530,560)])
         self.assertAlmostEqual(sum(p["length_mm"] for p in changed["component_segments"]),600)
+
+    def test_hose_slide_can_reuse_certified_straight_spline_for_new_sleeve(self):
+        model=open_model()
+        pipe,route=straight_pipe(model=model)
+        original=copy.deepcopy(route)
+        changed=edit_route(route,pipe,dict(kind="hose",center=400,length=120),model)
+        self.assertEqual(route,original)
+        self.assertTrue(changed["formal_valid"] and changed["exportable"])
+        parts=[p for p in changed["component_segments"] if p["kind"]!="aluminum"]
+        self.assertEqual([(p["kind"],p["start_s"],p["end_s"]) for p in parts],
+                         [("sleeve",310,340),("hose",340,460),("sleeve",460,490)])
+        self.assertTrue(all(s["type"]=="line" for c in parts if c["kind"]=="sleeve" for s in c["segments"]))
+        np.testing.assert_allclose(parts[-1]["segments"][0]["start"],[460,0,0],atol=1e-9)
+        np.testing.assert_allclose(parts[-1]["segments"][0]["end"],[490,0,0],atol=1e-9)
 
     def test_short_hose_blocks_export_and_out_of_bounds_is_not_silently_changed(self):
         pipe,route=straight_pipe()
-        changed=edit_route(route,pipe,dict(kind="hose",center=400,length=10))
-        self.assertFalse(changed["exportable"])
-        self.assertTrue(any(w["rule"]=="hose_length" for w in changed["constraint_report"]["hard_failures"]))
+        original=copy.deepcopy(route)
+        with self.assertRaisesRegex(ValueError,"真实弧长.*100"):
+            edit_route(route,pipe,dict(kind="hose",center=400,length=10))
+        self.assertEqual(route,original)
         for edit in (dict(kind="hose",center=5,length=30),dict(kind="hose",center=300,length=590)):
             with self.assertRaises(ValueError):edit_route(route,pipe,edit)
 
     def test_hose_only_bend_does_not_become_metal_bend(self):
-        pipe=PipeInstance.from_dict(dict(pipe_id="A",pipe_spec="metal_9",start=[0,0,0],goal=[210,210,0],start_dir=[10,0,0],goal_dir=[210,220,0]))
-        segments=[dict(type="line",start=[0,0,0],end=[200,0,0]),
-                  dict(type="arc",start=[200,0,0],end=[210,10,0],center=[200,10,0],radius=10,angle_deg=90),
-                  dict(type="line",start=[210,10,0],end=[210,210,0])]
-        r=refresh_route(dict(pipe_id="A",segments=segments),pipe,{**default_hose("metal_9"),"position_s_mm":200+math.pi*2.5,"hose_length_mm":40})
+        pipe,r=curved_hose_pipe(open_model())
         row=next(x for x in parameter_rows(pipe,r) if x["label"]=="金属最小弯曲半径")
         self.assertEqual(row["actual"],"直线段")
         rules={x["rule"] for x in r["constraint_report"]["hard_failures"]}
         self.assertNotIn("bend_radius",rules)
-        self.assertTrue(any(x["rule"]=="hose_bend_radius" for x in r["constraint_report"]["hard_failures"]))
-        angle_row=next(x for x in parameter_rows(pipe,r) if x["label"]=="最大完整弯曲角度")
-        self.assertAlmostEqual(angle_row["actual"],90)
-        self.assertFalse(r["exportable"])
+        self.assertNotIn("hose_bend_radius",rules)
+        self.assertEqual(r["metal_bend_count"],0)
+        self.assertEqual(r["hose_bend_count"],1)
+        count_row=next(x for x in parameter_rows(pipe,r) if x["label"]=="弯曲数量（含胶管）")
+        self.assertEqual(count_row["actual"],1)
+        self.assertTrue(r["formal_valid"] and r["exportable"])
+
+    def test_bent_sleeve_interval_is_rejected_without_moving_inputs(self):
+        pipe,route=curved_hose_pipe()
+        original=copy.deepcopy(route)
+        # The right sleeve would lie inside the curved hose.
+        with self.assertRaisesRegex(ValueError,"铝套.*(弯曲|不是直线)"):
+            edit_route(route,pipe,dict(kind="hose",center=255,length=110))
+        self.assertEqual(route,original)
+
+    def test_geometry_without_environment_is_not_formally_exportable(self):
+        pipe,route=straight_pipe()
+        self.assertTrue(route["geometry_report"]["valid"])
+        self.assertFalse(route["ui_environment_checked"])
+        self.assertFalse(route["formal_valid"] or route["exportable"])
+        checked=refresh_route(route,pipe,hose_entry(route,pipe),open_model())
+        self.assertTrue(checked["ui_environment_checked"] and checked["formal_valid"] and checked["exportable"])
 
     def test_pair_status_recomputed_after_other_pipe_moves(self):
-        a,ra=straight_pipe("A",0);b,rb=straight_pipe("B",3)
-        ra["ui_environment_checked"]=rb["ui_environment_checked"]=True
+        model=open_model()
+        a,ra=straight_pipe("A",0,model=model);b,rb=straight_pipe("B",3,model=model)
         config=RunConfig((a,b));check_pairs([ra,rb],config)
         self.assertFalse(ra["formal_valid"])
-        moved,new_rb=straight_pipe("B",50);new_rb["ui_environment_checked"]=True
+        moved,new_rb=straight_pipe("B",50,model=model)
         check_pairs([ra,new_rb],RunConfig((a,moved)))
         self.assertTrue(ra["formal_valid"])
         self.assertFalse(ra["inter_pipe_conflicts"])

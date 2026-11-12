@@ -120,12 +120,19 @@ def _hose_local_clearance_report(
         end_s = float(component.get("end_s", start_s))
         sample_count = max(3, int(math.ceil(max(0.0, end_s - start_s) / 5.0)) + 1)
         sample_s = np.linspace(start_s, end_s, sample_count)
-        local_path = (
-            sample_engineered_segments(clip_engineered_segments(engineered_segments, start_s, end_s), step=5.0, arc_step_deg=2.0)
-            if engineered_segments else
-            np.asarray([_path_point_at_distance(path, cumulative, value) for value in sample_s])
-        )
-        required_extra = max(0.0, float(component.get("outer_radius", core_radius)) - float(core_radius))
+        from route_clearance import sample_engineered_envelope
+        local_segments = component.get("segments") or (
+            clip_engineered_segments(engineered_segments, start_s, end_s) if engineered_segments else [])
+        if local_segments:
+            envelope = sample_engineered_envelope(local_segments, step=5.)
+            local_path = np.asarray(envelope["path"])
+            envelope_error = float(envelope["collision_envelope_error_mm"])
+        else:
+            local_path = np.asarray([_path_point_at_distance(path, cumulative, value) for value in sample_s])
+            envelope_error = 0.
+        physical_radius = float(component.get("outer_radius", core_radius))
+        collision_radius = physical_radius+envelope_error
+        required_extra = max(0.0, collision_radius-float(core_radius))
         margins = [
             _section_boundary_distance(collision_model, point)
             - required_extra
@@ -135,7 +142,7 @@ def _hose_local_clearance_report(
         # static obstacle sections alone cannot detect hose-to-hose overlap.
         from route_clearance import check_route_clearance
         pipe_reports = [check_route_clearance(
-            local_path.tolist(), float(component.get('outer_radius', core_radius)),
+            local_path.tolist(), collision_radius,
             reserved['path'], reserved['radius'], collision_model.required_clearance,
         ) for reserved in collision_model.reserved_routes]
         margins.extend(item['minimum_clearance'] - item['required_clearance'] for item in pipe_reports)
@@ -145,6 +152,11 @@ def _hose_local_clearance_report(
             "start_s_mm": start_s,
             "end_s_mm": end_s,
             "required_extra_radius_mm": required_extra,
+            "physical_radius_mm": physical_radius,
+            "collision_radius_mm": collision_radius,
+            "collision_envelope_error_mm": envelope_error,
+            "sampling_method": "bernstein_spline_chord_envelope" if envelope_error else "existing_line_arc_sampling",
+            "environment_method": "existing_dual_section_samples_with_spline_envelope",
             "minimum_margin_mm": float(min(margins) if margins else 0.0),
             "valid": bool(margins and min(margins) >= -1e-6),
         })
@@ -174,29 +186,17 @@ def _build_hose_layout_for_route(
         "default_sleeve_radial_clearance_mm": float(getattr(settings, "DEFAULT_SLEEVE_RADIAL_CLEARANCE_MM", 0.0)),
     }
     entries = [dict(item) for item in (pipe_segments or [])]
-    effective_specs = {key: dict(value) for key, value in specs.items()}
     overrides = dict(params.get("engineering_parameters") or {})
     core_spec = str(entries[0].get("core_spec", params.get("constraint_profile", {}).get("core_spec", ""))) if entries else ""
     cover_spec = str(entries[0].get("cover_spec", "")) if entries else ""
-    if core_spec in effective_specs and "metal_outer_diameter" in overrides:
-        effective_specs[core_spec]["outer_diameter"] = float(overrides["metal_outer_diameter"])
-    if cover_spec in effective_specs:
-        for key, value_key in (("material", "hose_material"), ("outer_diameter", "hose_outer_diameter"),
-                               ("wall_thickness", "hose_wall_thickness"), ("minimum_bend_radius", "hose_bend_radius_minimum")):
-            if value_key in overrides:
-                if key == "minimum_bend_radius":
-                    effective_specs[cover_spec][key] = max(
-                        float(effective_specs[cover_spec].get(key, 0.0)), float(overrides[value_key])
-                    )
-                else:
-                    effective_specs[cover_spec][key] = overrides[value_key]
-        if entries and "minimum_bend_radius_mm" in entries[0]:
-            entries[0]["minimum_bend_radius_mm"] = max(
-                float(effective_specs[cover_spec].get("minimum_bend_radius", 0.0)),
-                float(entries[0]["minimum_bend_radius_mm"]),
-            )
+    from v3_geometry import effective_specs as resolve_specs, construct_layout, sleeve_checks, _straight_axis
+    effective_specs = resolve_specs(core_spec, cover_spec, overrides) if entries else specs
+    profile = params.get("constraint_profile") or (
+        active_constraint_profile(core_spec, pipe_segments=entries, overrides=overrides) if entries else None)
+    source_curve = None
 
     def build_at(center_s: float | None = None) -> dict:
+        nonlocal source_curve
         configured = [dict(item) for item in entries]
         if center_s is not None and len(configured) == 1:
             item = configured[0]
@@ -209,12 +209,64 @@ def _build_hose_layout_for_route(
             engineered_segments,
             **defaults,
         )
+        if layout.get("enabled"):
+            try:
+                # These fixed sleeve axes and their adjacent metal do not
+                # change when only the hose is fitted. A witnessed hard failure
+                # can reject this position before expensive Spline certificates;
+                # every surviving position still receives the full final checks.
+                from pipe_ui.geometry import RouteCurve
+                if source_curve is None:
+                    source_curve = RouteCurve(engineered_segments)
+                temporary = []
+                for component in layout.get("components", []):
+                    pieces = source_curve.clip(component["start_s"], component["end_s"])
+                    if component["kind"] == "sleeve":
+                        pieces = [_straight_axis(pieces)]
+                    elif component["kind"] == "aluminum":
+                        pieces = [_straight_axis([piece]) if piece["type"] == "spline" else piece for piece in pieces]
+                    temporary.append({**component, "segments": pieces})
+                prechecks = sleeve_checks(temporary, core_spec)
+                failure = None
+                for sleeve in prechecks:
+                    limits = _sleeve_back_length_limits(profile, sleeve["spec"])
+                    if limits and sleeve["back_length"] + 1e-6 < float(limits[1]):
+                        failure = {"rule": "aluminum_sleeve_back_length", "actual_mm": sleeve["back_length"],
+                                   "minimum_mm": float(limits[1]), "spec": sleeve["spec"]}
+                        break
+                if failure is None and collision_model is not None:
+                    minimum = float(profile.get("sleeve_axis_clearance_minimum",
+                                                getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.)))
+                    for component in temporary:
+                        if component["kind"] != "sleeve":
+                            continue
+                        for point in sample_engineered_segments(component["segments"], step=5., arc_step_deg=2.):
+                            distance, name = _sleeve_axis_distance(point, collision_model, stop_at_minimum=minimum)
+                            if distance < minimum:
+                                failure = {"rule": "aluminum_sleeve_axis_clearance", "actual_mm": distance,
+                                           "minimum_mm": minimum, "component": name,
+                                           "measurement": "first_hard_failure_witness"}
+                                break
+                        if failure is not None:
+                            break
+                if failure is not None:
+                    layout["valid"] = False
+                    layout.setdefault("hard_failures", []).append({**failure, "stage": "sleeve_prefilter"})
+                    return layout
+                layout = construct_layout(engineered_segments, layout, effective_specs,
+                                          float(overrides.get("hose_fit_tolerance_mm", 1.0)))
+            except ValueError as exc:
+                layout["valid"] = False
+                layout.setdefault("hard_failures", []).append({"rule": "hose_spline", "reason": str(exc)})
+                return layout
+        final_segments = layout.get("engineered_segments", engineered_segments)
+        final_path = sample_engineered_segments(final_segments, step=5.0, arc_step_deg=2.0)
         local = _hose_local_clearance_report(
-            sampled_path,
+            final_path,
             layout,
             collision_model,
             float(params.get("pipe_radius", 0.0)),
-            engineered_segments,
+            final_segments,
         )
         layout["local_clearance"] = local
         if not local["valid"]:
@@ -224,6 +276,22 @@ def _build_hose_layout_for_route(
                 "minimum_margin_mm": local["minimum_margin_mm"],
                 "action": "search_position_or_reject",
             })
+        if layout.get("enabled") and layout.get("engineered_segments"):
+            # A position is not feasible until its actual straight sleeves
+            # satisfy operating-space limits; otherwise keep searching positions.
+            sleeves = sleeve_checks(layout["components"], core_spec)
+            checked = validate_route_constraints(final_path, {"segments": final_segments}, profile,
+                collision_model, None, metal_segment_groups=[c["segments"] for c in layout["components"]
+                if c["kind"] == "aluminum"], sleeve_specs=sleeves)
+            failures = checked["hard_failures"]
+            protected = validate_hard_waypoint_geometry(final_segments, params.get("hard_waypoints", []),
+                float(params.get("hard_waypoint_min_straight_mm", 15.)),
+                tangent_directions=params.get("hard_waypoint_tangent_directions"),
+                tangent_tolerance_deg=float(params.get("hard_waypoint_tangent_tolerance_deg", 5.)))
+            if not protected["valid"]:
+                failures.append({"rule": "hose_protected_waypoint", "reason": "胶管布局覆盖固定挂点直线区"})
+            layout["hard_failures"].extend(failures)
+            layout["valid"] = layout["valid"] and not failures
         return layout
 
     if not entries:
@@ -236,6 +304,8 @@ def _build_hose_layout_for_route(
         or entries[0].get("position_ratio") is not None
         or (initial.get("valid") and initial.get("local_clearance", {}).get("valid", True))
     ):
+        initial["position_search"] = {"positions_tested": 1,
+            "termination": "accepted" if initial.get("valid") else "fixed_or_unavailable_layout"}
         return initial
 
     item = entries[0]
@@ -247,7 +317,17 @@ def _build_hose_layout_for_route(
     step = max(5.0, min(10.0, length / 80.0))
     centers = np.arange(half_span, length - half_span + 1e-6, step)
     centers = np.unique(np.append(centers, length / 2.0))
-    candidates = [(float(center), build_at(float(center))) for center in centers]
+    candidates = []
+    # Include exact boundaries of eligible straight sleeves; a fixed 10 mm grid
+    # can miss a short valid placement interval entirely.
+    marks = np.r_[0., np.cumsum([engineered_segment_length(s) for s in engineered_segments])]
+    centers = np.unique(np.r_[centers, marks+half_span, marks-half_span])
+    centers = centers[(centers >= half_span) & (centers <= length-half_span)]
+    for center in sorted(centers, key=lambda c: abs(c-length/2)):
+        candidate_layout = build_at(float(center))
+        candidates.append((float(center), candidate_layout))
+        if candidate_layout.get("valid"):
+            break
     def layout_score(value):
         _center, layout = value
         hose_radius_failures = [
@@ -263,6 +343,14 @@ def _build_hose_layout_for_route(
         return (int(bool(layout.get("valid"))), -len(layout.get("hard_failures", [])), radius_margin, local_margin)
 
     best_center, best_layout = max(candidates, key=layout_score)
+    rejected = {}
+    for _, tested in [(length/2, initial), *candidates]:
+        for failure in tested.get("hard_failures", []):
+            rule = failure.get("rule", "unknown")
+            rejected[rule] = rejected.get(rule, 0)+1
+    best_layout["position_search"] = {"positions_tested": len(candidates)+1,
+        "rejection_counts": rejected,
+        "termination": "accepted" if best_layout.get("valid") else "positions_exhausted"}
     requested_center = length / 2.0
     if abs(best_center - requested_center) > 1e-6:
         best_layout.setdefault("warnings", []).append({
@@ -330,17 +418,12 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
         segment = dict(raw_segment)
         cover_spec = str(segment.get("cover_spec", ""))
         if cover_spec in specs and specs[cover_spec].get("kind") == "hose":
-            table_min = float(specs[cover_spec].get("minimum_bend_radius", 0.0))
-            requested_min = float(segment.get("minimum_bend_radius_mm", table_min))
-            if index == 0 and "hose_bend_radius_minimum" in overrides:
-                requested_min = float(overrides["hose_bend_radius_minimum"])
-            if requested_min + 1e-6 < table_min:
-                raise ValueError(
-                    f"hose_bend_radius_minimum for {cover_spec} cannot be below SAAA minimum {table_min:g} mm"
-                )
-            segment["minimum_bend_radius_mm"] = max(table_min, requested_min)
+            segment["minimum_bend_radius_mm"] = 3*float(overrides.get(
+                "hose_outer_diameter", specs[cover_spec]["outer_diameter"]))
         normalized_segments.append(segment)
     cover_ids = [str(segment.get("cover_spec")) for segment in normalized_segments if segment.get("cover_spec")]
+    from v3_geometry import effective_specs
+    effective_specs(spec_id, cover_ids[0] if cover_ids else None, overrides)
     return {
         "active_spec": spec_id,
         "core_spec": spec_id,
@@ -366,6 +449,8 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
         "valve_straight_minimum": float(overrides.get("valve_straight_minimum", getattr(settings, "VALVE_STRAIGHT_MINIMUM", 5.0))),
         "sleeve_axis_clearance_recommended": float(overrides.get("sleeve_axis_clearance_recommended", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_RECOMMENDED", 80.0))),
         "sleeve_axis_clearance_minimum": float(overrides.get("sleeve_axis_clearance_minimum", getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.0))),
+        **{key: float(overrides[key]) for key in ("sleeve_back_minimum", "sleeve_back_recommended")
+           if key in overrides},
         "spec_ids": spec_ids,
         "pipe_segments": normalized_segments,
     }
@@ -465,6 +550,37 @@ def project_point_to_path(point, path: np.ndarray) -> tuple[float, float]:
     return best_s, best_d
 
 
+def _sleeve_back_length_limits(profile, spec_id):
+    lengths = getattr(settings, "ALUMINUM_SLEEVE_BACK_LENGTHS", {}).get(spec_id)
+    if lengths:
+        return (profile.get("sleeve_back_recommended", lengths[0]),
+                profile.get("sleeve_back_minimum", lengths[1]))
+    return None
+
+
+def _sleeve_axis_distance(point, collision_model, *, stop_at_minimum=None):
+    """Full nearest raw obstacle distance, or a hard-failure witness for pruning.
+
+    The optional stop never certifies acceptance or claims the witness is the
+    global minimum. The complete final report calls this without an early stop.
+    """
+    best, best_name = float("inf"), None
+    for values, sections, axis, planar in (
+        (collision_model.x_values, collision_model.x_sections, 0, (1, 2)),
+        (collision_model.y_values, collision_model.y_sections, 1, (0, 2)),
+    ):
+        index = int(np.argmin(np.abs(values-float(point[axis]))))
+        point_2d = [float(point[planar[0]]), float(point[planar[1]])]
+        for component in sections[index].get("raw", {}).get("hard_obstacle_section_lines", []):
+            distance = (distance_to_component_lines(point_2d, component) if stop_at_minimum is None else
+                        distance_to_component_lines(point_2d, component, stop_at_minimum=stop_at_minimum))
+            if distance < best:
+                best, best_name = distance, component.get("name")
+            if stop_at_minimum is not None and best < stop_at_minimum:
+                return best, best_name
+    return best, best_name
+
+
 def validate_route_constraints(
     path: np.ndarray,
     engineered: dict,
@@ -561,7 +677,7 @@ def validate_route_constraints(
                 segment_s += abs(math.radians(float(segment.get("angle_deg", 0.0))) * float(segment.get("radius", 0.0)))
                 bend_intervals.append((arc_start, segment_s))
             else:
-                segment_s += dist(segment["start"], segment["end"])
+                segment_s += engineered_segment_length(segment)
         left_boundaries = [end for _start, end in bend_intervals if end <= valve_s]
         right_boundaries = [start for start, _end in bend_intervals if start >= valve_s]
         left = valve_s - max(left_boundaries or [0.0])
@@ -578,14 +694,14 @@ def validate_route_constraints(
     sleeve_axis_distances = []
     for sleeve in sleeve_specs:
         spec_id = str(sleeve.get("spec", profile["active_spec"]))
-        lengths = getattr(settings, "ALUMINUM_SLEEVE_BACK_LENGTHS", {}).get(spec_id)
+        lengths = _sleeve_back_length_limits(profile, spec_id)
         if lengths is None or sleeve.get("back_length") is None:
             warnings.append({"rule": "aluminum_sleeve_back_length_missing", "spec": spec_id})
         else:
             actual = float(sleeve.get("back_length", 0.0))
-            if actual < float(lengths[1]):
+            if actual + 1e-6 < float(lengths[1]):
                 hard_failures.append({"rule": "aluminum_sleeve_back_length", "actual_mm": actual, "minimum_mm": float(lengths[1]), "spec": spec_id})
-            elif actual < float(lengths[0]):
+            elif actual + 1e-6 < float(lengths[0]):
                 warnings.append({"rule": "aluminum_sleeve_back_length", "actual_mm": actual, "recommended_mm": float(lengths[0]), "spec": spec_id})
 
         start_s = sleeve.get("start_s")
@@ -615,20 +731,7 @@ def validate_route_constraints(
             path_s = cumulative_lengths(path)
             sleeve_path = path[(path_s >= lo_s - 1e-6) & (path_s <= hi_s + 1e-6)]
         for point in sleeve_path:
-            best = float("inf")
-            best_name = None
-            x_index = int(np.argmin(np.abs(collision_model.x_values - float(point[0]))))
-            x_raw = collision_model.x_sections[x_index].get("raw", {})
-            for component in x_raw.get("hard_obstacle_section_lines", []):
-                distance = distance_to_component_lines([float(point[1]), float(point[2])], component)
-                if distance < best:
-                    best, best_name = distance, component.get("name")
-            y_index = int(np.argmin(np.abs(collision_model.y_values - float(point[1]))))
-            y_raw = collision_model.y_sections[y_index].get("raw", {})
-            for component in y_raw.get("hard_obstacle_section_lines", []):
-                distance = distance_to_component_lines([float(point[0]), float(point[2])], component)
-                if distance < best:
-                    best, best_name = distance, component.get("name")
+            best, best_name = _sleeve_axis_distance(point, collision_model)
             if best < minimum_clearance:
                 hard_failures.append({"rule": "aluminum_sleeve_axis_clearance", "actual_mm": best, "minimum_mm": minimum_clearance, "component": best_name})
             elif best < recommended_clearance:
@@ -650,6 +753,10 @@ def validate_route_constraints(
         "aluminum_sleeve_axis_clearance_recommended": float(getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_RECOMMENDED", 80.0)),
         "aluminum_sleeve_axis_clearance_minimum": float(getattr(settings, "ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM", 65.0)),
         "aluminum_sleeve_axis_clearance_actual": min(sleeve_axis_distances, default=None),
+        "aluminum_sleeve_back_lengths": [
+            {"spec": s.get("spec"), "start_s": s.get("start_s"), "end_s": s.get("end_s"),
+             "actual_mm": s.get("back_length"), "method": "adjacent_metal_straight_geometry"}
+            for s in sleeve_specs if s.get("back_length") is not None],
         "hose_layout": hose_layout or {
             "enabled": False,
             "valid": True,
@@ -670,6 +777,9 @@ def validate_engineered_geometry(segments: list[dict], start, goal, start_direct
         b = np.asarray(segment["end"], dtype=float)
         if segment["type"] == "line":
             return norm(b - a)
+        if segment["type"] == "spline":
+            from hose_spline import derivatives
+            return norm(derivatives(segment, 1. if at_end else 0.)[0])
         center = np.asarray(segment["center"], dtype=float)
         normal = norm(np.cross(a - center, b - center))
         return norm(np.cross(normal, (b if at_end else a) - center))
@@ -1613,11 +1723,13 @@ def sampled_path(path: list[list[float]], step: float) -> list[list[float]]:
     return [p.tolist() for p in samples]
 
 
-def distance_to_component_lines(yz, comp: dict) -> float:
+def distance_to_component_lines(yz, comp: dict, *, stop_at_minimum=None) -> float:
     best = 1e18
     for line in comp.get("lines", []):
         for a, b in zip(line[:-1], line[1:]):
             best = min(best, point_segment_distance_2d(yz, a, b))
+            if stop_at_minimum is not None and best < stop_at_minimum:
+                return best
     return best
 
 
@@ -1757,6 +1869,9 @@ def engineered_segment_length(segment: dict) -> float:
         return dist(segment["start"], segment["end"])
     if segment.get("type") == "arc":
         return abs(math.radians(float(segment["angle_deg"]))) * float(segment["radius"])
+    if segment.get("type") == "spline":
+        from hose_spline import arc_length
+        return arc_length(segment)
     raise ValueError(f"unsupported engineered segment type: {segment.get('type')}")
 
 
@@ -1785,6 +1900,11 @@ def _arc_point(segment: dict, fraction: float) -> np.ndarray:
 def _clip_engineered_segment(segment: dict, fraction_start: float, fraction_end: float) -> dict | None:
     if fraction_end - fraction_start <= 1e-9:
         return None
+    if segment.get("type") == "spline":
+        from hose_spline import clip, parameter_at_length
+        length = engineered_segment_length(segment)
+        return clip(segment, parameter_at_length(segment, fraction_start*length),
+                    parameter_at_length(segment, fraction_end*length))
     if segment.get("type") == "line":
         a = np.asarray(segment["start"], dtype=float)
         b = np.asarray(segment["end"], dtype=float)
@@ -1845,6 +1965,11 @@ def sample_engineered_segments(segments: list[dict], step: float = 8.0, arc_step
     """Sample exact line/arc geometry, retaining every true segment endpoint."""
     points = []
     for segment in segments:
+        if segment["type"] == "spline":
+            from hose_spline import sample
+            local = sample(segment, step=step, chord_error=.01)
+            points.extend(np.asarray(p, dtype=float) for p in (local[1:] if points else local))
+            continue
         length = engineered_segment_length(segment)
         count = max(1, int(math.ceil(length / step)))
         if segment["type"] == "arc":
@@ -1853,7 +1978,10 @@ def sample_engineered_segments(segments: list[dict], step: float = 8.0, arc_step
             points.append(np.asarray(segment["start"], dtype=float))
         for index in range(1, count + 1):
             fraction = index / count
-            if segment["type"] == "arc":
+            if segment["type"] == "spline":
+                from hose_spline import evaluate, parameter_at_length
+                point = evaluate(segment, parameter_at_length(segment, fraction*length))
+            elif segment["type"] == "arc":
                 point = _arc_point(segment, fraction)
             else:
                 point = (np.asarray(segment["end"], dtype=float) if index == count else
@@ -1887,11 +2015,15 @@ def build_component_geometry(sampled: np.ndarray, engineered_segments: list[dict
     for component in layout.get("components", []):
         start_s = max(0.0, min(float(component["start_s"]), total))
         end_s = max(start_s, min(float(component["end_s"]), total))
-        segments = clip_engineered_segments(engineered_segments, start_s, end_s)
+        segments = component.get("segments") or clip_engineered_segments(engineered_segments, start_s, end_s)
         local_path = sample_engineered_segments(segments, step=sample_step, arc_step_deg=2.0)
         kind = str(component["kind"])
+        spec = getattr(settings, "PIPE_SPECS", {}).get(component.get("spec_id"), {})
         result.append({
             **component,
+            "outer_diameter": component.get("outer_diameter", 2*float(component["outer_radius"])),
+            "inner_diameter": component.get("inner_diameter", spec.get("inner_diameter")),
+            "wall_thickness": component.get("wall_thickness", spec.get("wall_thickness")),
             "start_s": start_s,
             "end_s": end_s,
             "length_mm": end_s - start_s,
@@ -1904,6 +2036,7 @@ def build_component_geometry(sampled: np.ndarray, engineered_segments: list[dict
 
 
 def engineer_route(source_route: dict, color: str, params: dict) -> dict:
+    from v3_geometry import sleeve_checks
     route_name = source_route.get("name", "route")
     guide = np.asarray(source_route["path"], dtype=float)
     guide = remove_close_points(guide, 1e-6)
@@ -2061,6 +2194,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     used_hose_layout = None
     radius_search = []
     radius_candidates = []
+    rejection_counts = {}
     # Preserve existing successful geometry: exhaust the original candidate
     # order and radii before considering any additional endpoint dogleg.
     control_search = [(control, recovery) for recovery in (False, True) for control in control_options]
@@ -2148,10 +2282,37 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     params,
                     collision_model,
                 )
+                if not hose_layout.get("valid"):
+                    for failure in hose_layout.get("hard_failures", []):
+                        reason = failure.get("reason") or failure.get("rule", "hose_layout")
+                        rejection_counts[reason] = rejection_counts.get(reason, 0)+1
+                    continue
+                if hose_layout.get("engineered_segments"):
+                    candidate["segments"] = hose_layout["engineered_segments"]
+                    candidate["sampled_path"] = sample_engineered_segments(
+                        candidate["segments"], step=collision_sample_step, arc_step_deg=2.)
+                    candidate["protected_waypoint_geometry"] = validate_hard_waypoint_geometry(
+                        candidate["segments"], hard_points,
+                        float(params.get("hard_waypoint_min_straight_mm", 15.)),
+                        tangent_directions=params.get("hard_waypoint_tangent_directions"),
+                        tangent_tolerance_deg=float(params.get("hard_waypoint_tangent_tolerance_deg", 5.)))
+                    geometry_report = validate_engineered_geometry(
+                        candidate["segments"], route_start, route_goal,
+                        route_start_dir-route_start, route_goal_dir-route_goal)
+                    collision_report = (joint_validate_path(collision_model, candidate["sampled_path"],
+                        sample_step=collision_sample_step) if collision_model is not None else None)
+                    clearance_ok = collision_report is None or (
+                        collision_report["hard_bad_segments"] == 0
+                        and collision_report.get("inter_pipe_bad_segments", 0) == 0
+                        and (allow_soft or collision_report["soft_bad_segments"] == 0))
                 constraint_report = validate_route_constraints(
                     candidate["sampled_path"], candidate, constraint_profile,
                     collision_model=collision_model,
                     hose_layout=hose_layout,
+                    metal_segment_groups=[c["segments"] for c in hose_layout.get("components", [])
+                                          if c["kind"] == "aluminum"] if hose_layout.get("engineered_segments") else None,
+                    sleeve_specs=sleeve_checks(
+                        hose_layout.get("components", []), constraint_profile["core_spec"]),
                 )
                 if (candidate["corner_angle_valid"] and clearance_ok
                         and constraint_report["valid"] and geometry_report["valid"]
@@ -2172,7 +2333,8 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
             f"physical_bend_angle<={constraint_profile['bend_angle_maximum']:.1f} deg, "
             f"corner_angle>={params['min_corner_angle_deg']:.1f} deg, "
             f"bend_angle>={float(getattr(settings, 'BEND_ANGLE_MINIMUM_DEG', 5.0)):.1f} deg, "
-            "manufacturing spacing, and continuous endpoint-aligned geometry"
+            "manufacturing spacing, and continuous endpoint-aligned geometry; "
+            f"hose_candidate_rejections={rejection_counts}"
         )
     control = used_control
     control_before_s_bend = used_control
@@ -2187,6 +2349,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
             params,
             collision_model,
         )
+    from v3_geometry import effective_specs
+    final_metal_spec = effective_specs(constraint_profile["core_spec"], None,
+                                       params.get("engineering_parameters"))[constraint_profile["core_spec"]]
     component_geometry = build_component_geometry(
         sampled,
         engineered["segments"],
@@ -2197,6 +2362,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                 "start_s": 0.0,
                 "end_s": exact_length,
                 "outer_radius": constraint_profile["core_outer_radius"],
+                "outer_diameter": final_metal_spec["outer_diameter"],
+                "inner_diameter": final_metal_spec["inner_diameter"],
+                "wall_thickness": final_metal_spec["wall_thickness"],
                 "length_mm": exact_length,
             }]
         },
@@ -2222,8 +2390,13 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         {"count": 0, "components": [], "segments": [], "allowed": False}
     )
 
+    from v3_geometry import bend_counts
     return {
         "name": route_name,
+        "constraint_version": "v3",
+        "engineering_parameters": dict(params.get("engineering_parameters") or {}),
+        "ui_environment_checked": collision_model is not None,
+        **bend_counts(component_geometry),
         "pipe_id": params.get("pipe_id"),
         "start": route_start.tolist(),
         "goal": route_goal.tolist(),
@@ -2266,8 +2439,8 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         "guide_length": path_length(guide),
         "engineered_length": exact_length,
         "arc_count": engineered["arc_count"],
-        "turn_count": engineered["turn_count"],
-        "main_turn_count": int(engineered["turn_count"]),
+        "turn_count": bend_counts(component_geometry)["total_bend_count"],
+        "main_turn_count": bend_counts(component_geometry)["metal_bend_count"],
         "radius_reduced_count": engineered["radius_reduced_count"],
         "max_turn_angle_deg": engineered["max_turn_angle_deg"],
         "min_corner_angle_deg": engineered["min_corner_angle_deg"],

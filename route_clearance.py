@@ -17,6 +17,30 @@ import numpy as np
 from pipe_config import PipeInstance, spec_outer_radius
 
 
+SPLINE_COLLISION_CHORD_ERROR_MM = .01
+
+
+def sample_engineered_envelope(segments, step=5.0):
+    """Return a path and the extra radius enclosing its exact Spline geometry.
+
+    Existing line/arc sampling policy is retained. The new Spline approximation
+    is bounded over every full Bernstein span; no cached display path is trusted.
+    """
+    from hose_spline import sample_with_parameters
+    from main3 import sample_engineered_segments
+    points, maximum = [], 0.
+    for segment in segments:
+        if segment.get("type") == "spline":
+            local = sample_with_parameters(segment, step, SPLINE_COLLISION_CHORD_ERROR_MM)
+            path = local["points"]
+            maximum = max(maximum, local["chord_error_bound_mm"])
+        else:
+            path = sample_engineered_segments([segment], step=step, arc_step_deg=2.)
+        points.extend(path if not points else path[1:])
+    return {"path": np.asarray(points).tolist(), "collision_envelope_error_mm": maximum,
+            "sampling_method": "bernstein_spline_chord_envelope" if maximum else "existing_line_arc_sampling"}
+
+
 def _point(value: Any, field_name: str) -> np.ndarray:
     if isinstance(value, (str, bytes, Mapping)):
         raise ValueError(f"{field_name} must contain exactly three coordinates")
@@ -280,6 +304,10 @@ def check_pipe_clearance(
                 required, sample_step,
             )
             item.update(component_a=part_a['kind'], component_b=part_b['kind'])
+            item.update(physical_radius_a=part_a.get('physical_radius', part_a['radius']),
+                        physical_radius_b=part_b.get('physical_radius', part_b['radius']),
+                        collision_envelope_error_a_mm=part_a.get('collision_envelope_error_mm', 0.),
+                        collision_envelope_error_b_mm=part_b.get('collision_envelope_error_mm', 0.))
             reports.append(item)
     report = min(reports, key=lambda item: item['minimum_clearance'])
     report['envelope_mode'] = 'local_components'
@@ -296,6 +324,10 @@ def component_paths(route: Any, core_radius: float) -> list[dict]:
     """
     components = route.get('component_segments', []) if isinstance(route, Mapping) else []
     if not components:
+        if isinstance(route, Mapping) and any(s.get('type') == 'spline' for s in route.get('segments', [])):
+            sampled = sample_engineered_envelope(route['segments'], float(route.get('collision_sample_step_mm', 8.)))
+            return [{**sampled, 'radius': core_radius+sampled['collision_envelope_error_mm'],
+                     'physical_radius': core_radius, 'kind': 'aluminum'}]
         points = np.asarray(_path_value(route), dtype=float)
         return [{'path': points.tolist(), 'radius': core_radius, 'kind': 'aluminum'}]
     result = []
@@ -305,7 +337,12 @@ def component_paths(route: Any, core_radius: float) -> list[dict]:
         if hi <= lo:
             continue
         path = item.get('path')
-        if path is None and item.get('segments'):
+        envelope_error, sampling_method = 0., 'existing_line_arc_sampling'
+        if any(s.get('type') == 'spline' for s in item.get('segments', [])):
+            sampled = sample_engineered_envelope(item['segments'], float(route.get('collision_sample_step_mm', 8.)))
+            path, envelope_error = sampled['path'], sampled['collision_envelope_error_mm']
+            sampling_method = sampled['sampling_method']
+        elif path is None and item.get('segments'):
             from main3 import sample_engineered_segments
             path = sample_engineered_segments(
                 item['segments'], step=float(route.get('collision_sample_step_mm', 8.0)),
@@ -320,7 +357,10 @@ def component_paths(route: Any, core_radius: float) -> list[dict]:
             interior = points[(lengths > lo) & (lengths < hi)].tolist()
             path = [point_at(lo), *interior, point_at(hi)]
         result.append({'path': path,
-                       'radius': float(item['outer_radius']), 'kind': item['kind']})
+                       'radius': float(item['outer_radius'])+envelope_error,
+                       'physical_radius': float(item['outer_radius']),
+                       'collision_envelope_error_mm': envelope_error,
+                       'sampling_method': sampling_method, 'kind': item['kind']})
     return result
 
 
@@ -329,7 +369,7 @@ def local_radius_at_point(route: Any, point: Any, core_radius: float) -> float:
     entries = []
     for item in component_paths(route, core_radius):
         report = path_tangent_at_point(item['path'], point)
-        entries.append((report['distance_to_route_mm'], item['radius']))
+        entries.append((report['distance_to_route_mm'], item.get('physical_radius', item['radius'])))
     nearest = min(distance for distance, _ in entries)
     return max(radius for distance, radius in entries if distance <= nearest + 1e-6)
 
