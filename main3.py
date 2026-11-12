@@ -168,8 +168,8 @@ def _build_hose_layout_for_route(
     # Material stations use the exact centerline arc length, never chord length.
     length = sum(engineered_segment_length(segment) for segment in engineered_segments)
     defaults = {
-        "default_hose_length_options_mm": tuple(getattr(settings, "HOSE_LENGTH_OPTIONS_MM", (30.0, 75.0))),
-        "default_hose_length_mm": float(getattr(settings, "DEFAULT_HOSE_LENGTH_MM", 30.0)),
+        "default_hose_length_options_mm": tuple(getattr(settings, "HOSE_LENGTH_OPTIONS_MM", (100.0,))),
+        "default_hose_length_mm": float(getattr(settings, "DEFAULT_HOSE_LENGTH_MM", 100.0)),
         "default_sleeve_length_mm": float(getattr(settings, "DEFAULT_ALUMINUM_SLEEVE_LENGTH_MM", 30.0)),
         "default_sleeve_radial_clearance_mm": float(getattr(settings, "DEFAULT_SLEEVE_RADIAL_CLEARANCE_MM", 0.0)),
     }

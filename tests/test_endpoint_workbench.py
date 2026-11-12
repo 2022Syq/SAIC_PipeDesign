@@ -52,6 +52,7 @@ def workbench(tmp_path, monkeypatch):
     monkeypatch.setattr(app_module, "OUTPUT", output)
     monkeypatch.setattr(app_module, "ModelStore", ModelStub)
     app = Workbench.__new__(Workbench)
+    app.prices = app_module.default_prices()
     app.config = None
     app.endpoint_draft = from_config(None)
     app.model_dir = model_dir

@@ -3,3 +3,4 @@ shapely
 matplotlib
 pywin32
 pycatia
+openpyxl>=3.1,<4

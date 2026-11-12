@@ -48,8 +48,8 @@ EDITABLE_PARAMETER_KEYS = {
 
 
 def default_hose(spec):
-    return {"core_spec": spec, "cover_spec": COVERS[spec], "min_length_mm": 30.,
-            "hose_length_mm": 30., "sleeve_length_mm": 30.}
+    return {"core_spec": spec, "cover_spec": COVERS[spec], "min_length_mm": 100.,
+            "hose_length_mm": 100., "sleeve_length_mm": 30.}
 
 
 def config_payload(config):
@@ -130,9 +130,11 @@ def with_specs(config, selections, parameter_edits=None):
             pipe["pipe_segments"][0]["minimum_bend_radius_mm"] = float(edits["hose_bend_radius_minimum"])
         if "hose_length_minimum" in edits:
             minimum = float(edits["hose_length_minimum"])
+            if minimum < 100:
+                raise ValueError("胶管长度下限不得小于 100 mm")
             entry = pipe["pipe_segments"][0]
             entry["min_length_mm"] = minimum
-            entry["length_options_mm"] = sorted(set([30.0, 75.0, minimum]))
+            entry["length_options_mm"] = [minimum]
             entry["hose_length_mm"] = max(float(entry.get("hose_length_mm", minimum)), minimum)
         pipe["engineering_parameters"] = edits
     return RunConfig.from_dict(payload)
@@ -172,14 +174,15 @@ def hose_entry(route, pipe):
 
 def ui_exportable(route):
     """Bend geometry failures cannot use the workbench's warning export path."""
-    forbidden_rules = {"bend_radius", "uniform_bend_radius", "hose_bend_radius", "bend_angle_maximum"}
     return bool(route.get("geometry_report", {}).get("valid")
         and route.get("protected_waypoint_geometry", {}).get("valid")
         and not route.get("diagnostic_only")
         and route.get("segments")
         and all(segment.get("type") in {"line", "arc"} for segment in route["segments"])
-        and not any(item.get("rule") in forbidden_rules
-                    for item in route.get("constraint_report", {}).get("hard_failures", [])))
+        and not route.get("constraint_report", {}).get("hard_failures")
+        and not route.get("hard_conflicts") and not route.get("inter_pipe_conflicts")
+        and not any(not r.get("valid") for r in route.get("double_clamp_reports", []))
+        and route.get("editor_waypoint_report", {}).get("valid", True))
 
 
 def refresh_route(route, pipe, entry, model=None):
@@ -258,6 +261,9 @@ def refresh_route(route, pipe, entry, model=None):
         result["hard_conflict_components"] = conflicts["components"]
     result["formal_valid"] = bool(geometry["valid"] and protected["valid"] and report["valid"]
                                   and model is not None and not result.get("hard_conflicts"))
+    from .editing import waypoint_report
+    result["editor_waypoint_report"] = waypoint_report(result)
+    result["formal_valid"] = result["formal_valid"] and result["editor_waypoint_report"]["valid"]
     result["exportable"] = ui_exportable(result)
     result["ui_export_policy"] = "constraint_warnings_allowed"
     return result
@@ -269,6 +275,9 @@ def edit_route(route, pipe, edit, model=None):
     if edit["kind"] == "hose":
         # Sleeve length is intentionally not accepted from the browser.
         entry.update(position_s_mm=float(edit["center"]), hose_length_mm=float(edit["length"]))
+    elif edit["kind"] == "batch":
+        from .editing import apply_waypoints
+        candidate = apply_waypoints(candidate, pipe, edit)
     elif edit["kind"] == "route":
         segments, report = rebuild_local(route["segments"], float(edit["station"]),
             edit["delta"], float(edit.get("influence", 200)), fixed_intervals=fixed_intervals(route, pipe))
@@ -296,7 +305,8 @@ def check_pairs(routes, config):
         route["formal_valid"] = bool(route.get("geometry_report", {}).get("valid")
             and route.get("protected_waypoint_geometry", {}).get("valid")
             and route.get("constraint_report", {}).get("valid")
-            and route.get("ui_environment_checked") and not route.get("hard_conflicts"))
+            and route.get("ui_environment_checked") and not route.get("hard_conflicts")
+            and route.get("editor_waypoint_report", {}).get("valid", True))
     for i, left in enumerate(routes):
         for right in routes[i+1:]:
             report = check_pipe_clearance(pipes[left["pipe_id"]], collision_routes[left["pipe_id"]],
@@ -311,6 +321,7 @@ def check_pairs(routes, config):
         route["double_clamp_reports"] = [r for r in reports if route["pipe_id"] in (r["pipe_id_a"], r["pipe_id_b"])]
         if any(not r["valid"] for r in route["double_clamp_reports"]):
             route["formal_valid"] = False
+        route["exportable"] = ui_exportable(route)
 
 
 RULE_NAMES = {
@@ -455,10 +466,15 @@ def parameter_rows(pipe, route=None):
         row("起点直线段", route.get("geometry_report", {}).get("start_straight_length_mm"))
         row("终点直线段", route.get("geometry_report", {}).get("goal_straight_length_mm"))
     if hose:
-        row("胶管长度", hose["end_s"]-hose["start_s"], minimum=value("hose_length_minimum", hose_entry(route, pipe).get("min_length_mm", 30)),
+        row("胶管长度", hose["end_s"]-hose["start_s"], minimum=value("hose_length_minimum", hose_entry(route, pipe).get("min_length_mm", 100)),
             minimum_key="hose_length_minimum")
         row("胶管中心距起点（沿线）", (hose["start_s"]+hose["end_s"])/2)
         row("每端铝套长度", hose_entry(route, pipe)["sleeve_length_mm"])
+    elif route is None:
+        entries = getattr(pipe, "pipe_segments", ())
+        entry = entries[0] if entries else default_hose(pipe.pipe_spec)
+        row("胶管长度下限（默认 100 mm）", minimum=value("hose_length_minimum", entry.get("min_length_mm", 100)),
+            minimum_key="hose_length_minimum", input_min=100)
     row("实体外缘净距要求", value("required_clearance", pipe.required_clearance), actual_key="required_clearance")
     row("固定挂点", "、".join(g.name for g in pipe.required_hangers) or "无", unit="")
     return rows
@@ -477,6 +493,9 @@ def route_view(route, pipe):
                            "path": local.sample(step=display_step, arc_step_deg=4.0)[0].tolist(),
                            "start_s": component["start_s"], "end_s": component["end_s"]})
     return {"pipe_id": pipe.pipe_id, "color": "#c7b79d", "radius": pipe.planning_radius,
+            "editor_waypoints": route.get("editor_waypoints", []),
+            "edit_settings": route.get("edit_settings", {}),
+            "route_version": route.get("route_version", ""),
             **curve.display(step=display_step, arc_step_deg=4.0), "fixedIntervals": fixed_intervals(route, pipe),
             "components": components, "hose": entry, "warnings": warnings_for(route),
             "parameters": parameter_rows(pipe, route), "exportable": route.get("exportable", False)}

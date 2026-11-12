@@ -530,7 +530,9 @@ def close_existing_document_for_path(catia, output: Path, current_doc=None) -> N
             name = str(doc.Name).lower()
         except Exception:
             name = ""
-        if full_name == target or name == Path(output).name.lower():
+        if full_name == target:
+            if not bool(doc.Saved):
+                raise ValueError(f"目标 CATPart 尚有未保存修改，请先保存或关闭：{output}")
             to_close.append(doc)
 
     for doc in to_close:
@@ -577,24 +579,15 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
             route.get("formal_valid") is False or route.get("exportable") is False)):
         raise ValueError("diagnostic or non-exportable routes cannot generate CATPart")
     constraint_report = route.get("constraint_report") or {}
-    forbidden_export_rules = {
-        "bend_radius",
-        "uniform_bend_radius",
-        "hose_bend_radius",
-        "bend_angle_maximum",
-    }
-    forbidden_failures = [
-        item for item in constraint_report.get("hard_failures", [])
-        if item.get("rule") in forbidden_export_rules
-    ]
+    forbidden_failures = constraint_report.get("hard_failures", [])
     if forbidden_failures:
         rules = ", ".join(sorted({str(item["rule"]) for item in forbidden_failures}))
         raise ValueError(f"CATPart export blocked by bend geometry constraints: {rules}")
     route_name = safe_name(route.get("name", "route"))
     segments = route.get("segments") or []
-    if not allow_constraint_warnings and (route.get("hard_conflicts") or route.get("inter_pipe_conflicts")):
+    if route.get("hard_conflicts") or route.get("inter_pipe_conflicts"):
         raise ValueError("routes with hard or inter-pipe conflicts cannot generate CATPart")
-    if not allow_constraint_warnings and any(not item.get('valid', False) for item in route.get('double_clamp_reports', [])):
+    if any(not item.get('valid', False) for item in route.get('double_clamp_reports', [])):
         raise ValueError('routes with invalid double clamps cannot generate CATPart')
     if route.get('protected_waypoint_geometry', {}).get('valid') is False:
         raise ValueError('invalid guardian geometry cannot generate CATPart')
@@ -606,7 +599,14 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
             raise ValueError(f"route {key} is invalid; CATPart export is blocked")
 
     validate_catia_route_geometry(route)
-
+    from pipe_ui.editing import waypoint_report
+    if not waypoint_report(route)["valid"]:
+        raise ValueError("编辑途径点距离或顺序不符合要求")
+    for component in route.get("component_segments", []):
+        if component.get("kind") == "hose":
+            from pipe_ui.geometry import RouteCurve
+            if RouteCurve(component["segments"]).length < 100-1e-6:
+                raise ValueError("胶管本体长度不得小于 100 mm")
     win32 = import_catia_client()
     catia = win32.Dispatch("CATIA.Application")
     catia.Visible = bool(visible)

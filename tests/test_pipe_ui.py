@@ -96,7 +96,7 @@ class PipeUiTests(unittest.TestCase):
         self.assertFalse(route["exportable"])
         route["constraint_report"]["hard_failures"] = [{"rule": "hose_length"}]
         check_pairs([route], RunConfig((pipe,)))
-        self.assertTrue(route["exportable"])
+        self.assertFalse(route["exportable"])
 
     def test_display_sampling_is_sparser_than_collision_sampling(self):
         pipe = PipeInstance.from_dict(dict(pipe_id="A", pipe_spec="metal_9",
@@ -330,10 +330,10 @@ class PipeUiTests(unittest.TestCase):
                          [("sleeve",330,360),("hose",360,440),("sleeve",440,470)])
         self.assertAlmostEqual(sum(p["length_mm"] for p in changed["component_segments"]),600)
 
-    def test_short_hose_is_warning_but_out_of_bounds_is_not_silently_changed(self):
+    def test_short_hose_blocks_export_and_out_of_bounds_is_not_silently_changed(self):
         pipe,route=straight_pipe()
         changed=edit_route(route,pipe,dict(kind="hose",center=400,length=10))
-        self.assertTrue(changed["exportable"])
+        self.assertFalse(changed["exportable"])
         self.assertTrue(any(w["rule"]=="hose_length" for w in changed["constraint_report"]["hard_failures"]))
         for edit in (dict(kind="hose",center=5,length=30),dict(kind="hose",center=300,length=590)):
             with self.assertRaises(ValueError):edit_route(route,pipe,edit)
@@ -369,7 +369,7 @@ class PipeUiTests(unittest.TestCase):
         before=copy.deepcopy(r)
         with patch("main4.import_catia_client",side_effect=RuntimeError("COM boundary reached")):
             with self.assertRaises(ValueError):create_catia_part(r,Path("unused.CATPart"),4.5,False,False)
-            with self.assertRaisesRegex(RuntimeError,"COM boundary reached"):
+            with self.assertRaisesRegex(ValueError,"hard or inter-pipe"):
                 create_catia_part(r,Path("unused.CATPart"),4.5,False,False,allow_constraint_warnings=True)
         self.assertEqual(r,before)
         r["geometry_report"]["valid"]=False

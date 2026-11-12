@@ -30,7 +30,7 @@ HANGER_POINTS = []
 # A valid pipe route should pass within this distance of each hanger point (mm).
 HANGER_POINT_DISTANCE_RANGE = 100.0
 
-# 空调管规格。金属管是连续芯管，胶管只在指定管段外包覆。
+# 空调管规格。按生成组件分段计量；胶管和铝套区间不额外计入金属管（v2.4 Q25）。
 # SAAA 表中的 R15、R20 等表示最低中心线弯曲半径，实际半径允许等于或大于该值。
 # 金属弯管半径采用 SAAA 表值作为最低值；不叠加 1.5D。
 # 直线段推荐值和极限值分别按 SAAA F2:F5 执行；F1 的 1.5D 是模具夹痕说明，不替代各规格极限值。
@@ -133,10 +133,10 @@ PIPE_SPECS = {
 }
 
 # 胶管分段参数（单位：mm）。PIPE_SEGMENTS 为空时保持历史整根铝管行为。
-# min_length_mm 目前只允许工程师确认的 30 或 75；hose_length_mm 可在不低于
+# min_length_mm 不得低于 100 mm；hose_length_mm 可在不低于
 # 该下限时调整。position_s_mm 是胶管中心沿整条中心线的弧长位置，省略时取中部。
-HOSE_LENGTH_OPTIONS_MM = (30.0, 75.0)
-DEFAULT_HOSE_LENGTH_MM = 30.0
+HOSE_LENGTH_OPTIONS_MM = (100.0,)
+DEFAULT_HOSE_LENGTH_MM = 100.0
 DEFAULT_ALUMINUM_SLEEVE_LENGTH_MM = 30.0
 DEFAULT_SLEEVE_RADIAL_CLEARANCE_MM = 0.0
 ENGINEERING_COMPONENT_COLORS = {

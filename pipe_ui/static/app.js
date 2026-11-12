@@ -19,12 +19,21 @@ function adoptState(next,replaceDraft=false){endpointAdopt(next,replaceDraft);st
 function specsChanged(){return state.pipes.some(p=>serverSpecs[p.pipe_id]!==p.spec||serverParameters[p.pipe_id]!==JSON.stringify(p.edits||{}));}
 function updateProgress(jobInfo=currentJob){
   currentJob=jobInfo;
+  if(busy&&activeAction==="optimize"){
+    const message=jobInfo?.status==="done"?jobInfo.result?.message||"局部候选已完成整根校核":
+      jobInfo?.status==="error"?`局部优化未完成：${jobInfo.message||"请查看状态提示"}`:
+      jobInfo?.progress?.message||"正在生成局部候选…";
+    $("optimizationProgress").textContent=message;return;
+  }
   if(!busy||activeAction!=="plan")return;
   const seconds=Math.max(0,Math.floor(Date.now()/1000-(jobInfo?.started_at||Date.now()/1000)));
   $("elapsed").textContent=seconds<60?`已运行 ${seconds} 秒`:`已运行 ${Math.floor(seconds/60)} 分 ${seconds%60} 秒`;
   const progress=jobInfo?.progress;
   const message=progress?`${progress.message} · 已完成 ${progress.completed} / ${progress.total} 根`:"正在准备规划…";
   if($("planningProgress").textContent!==message)$("planningProgress").textContent=message;
+}
+function optimizationTerminalMessage(result,errorMessage=""){
+  return errorMessage?`优化操作未完成：${errorMessage}`:result?.result?.message||"局部优化操作已完成";
 }
 setInterval(()=>updateProgress(),1000);
 try {modelView=new ModelViewport($("modelScene"));}
@@ -36,7 +45,7 @@ function setStatus(message,kind="") {
   $("operationError").textContent=kind==="error"?message:"";
 }
 function element(tag,text,className) {const node=document.createElement(tag);if(text!==undefined)node.textContent=text;if(className)node.className=className;return node;}
-function selectedPointPosition(){return picked ? add(picked.point,gesture?.kind==="edit"?gesture.delta:(pending?.kind==="route"?pending.delta:[0,0,0])):[0,0,0];}
+function selectedPointPosition(){return picked ? add(draftPoint(picked),gesture?.kind==="edit"?gesture.delta:[0,0,0]):[0,0,0];}
 function fmt(value,unit=""){return value===null||value===undefined?"未提供":typeof value==="number"?`${Number(value.toFixed(2))}${unit==="°"?"°":""}`:String(value);}
 
 async function request(path,body) {
@@ -45,6 +54,7 @@ async function request(path,body) {
 }
 async function job(action,args={},message="正在处理…") {
   if(busy)return;
+  const previousDraftKey=draftKey();
   const replacesEnvironment=["choose_model","choose_model_selection","open_project","resume_result"].includes(action);
   if(partDrafts.size&&replacesEnvironment&&!window.confirm("有环境零件约束尚未保存。继续会放弃这些修改，是否继续？"))return;
   if(action==="plan"&&partDrafts.size){setStatus("请先保存或撤销环境零件约束，再生成规划。","error");return;}
@@ -53,9 +63,9 @@ async function job(action,args={},message="正在处理…") {
   endpointCapture();
   busy=true;activeAction=action;currentJob={started_at:Date.now()/1000};renderControls();setStatus(message,"busy");
   if(action==="plan")resetPanelScroll();
+  let result=null,errorMessage="";
   try{
     await request("/api/"+action,args);
-    let result;
     while(true){await new Promise(resolve=>setTimeout(resolve,700));result=await request("/api/job");updateProgress(result);if(result.status!=="running")break;}
     if(result.status==="error")throw Error(result.message);
     const oldStage=state.stage,selections=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec])),parameterEdits=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,{...(p.edits||{})}]));
@@ -70,16 +80,22 @@ async function job(action,args={},message="正在处理…") {
     if(!["plan","open_project","save_draft","update_draft","reference_import","import_catia","resume_result"].includes(action)&&state.stage==="configure")
       for(const pipe of state.pipes)if(selections[pipe.pipe_id]){pipe.spec=selections[pipe.pipe_id];pipe.parameters=pipe.spec_parameters[pipe.spec];pipe.edits=parameterEdits[pipe.pipe_id]||{};}
     selected=Math.max(0,Math.min(selected,state.routes.length-1));inspected=Math.min(inspected,Math.max(0,state.pipes.length-1));
-    if(["edit","open_project","plan","configure","resume_result"].includes(action)){pending=null;preview=null;picked=null;previewComponents=null;$("pickInfo").hidden=true;}
+    if(["edit","accept_optimization","open_project","plan","configure","resume_result"].includes(action)){if(action==="edit"&&previousDraftKey)localStorage.removeItem(previousDraftKey);editUndo=[];pending=null;preview=null;picked=null;previewComponents=null;$("pickInfo").hidden=true;}
     // Keep unchanged GPU meshes and the camera while the changed part is loading.
     if(result.result?.reset_models){modelReady=false;if(replacesEnvironment)modelFit=false;}
     renderAll();
+    if(["open_project","resume_result","plan"].includes(action))offerDraftRecovery();
+    if(action==="prices")renderCostTables();
     await refreshModels();
     if(oldStage!==state.stage){fitView();resetPanelScroll();}
     setStatus(result.result?.message||"操作完成");
     return result.result;
-  }catch(error){setStatus(error.message,"error");}
-  finally{busy=false;activeAction=null;renderControls();schedule();}
+  }catch(error){errorMessage=error.message;setStatus(errorMessage,"error");}
+  finally{
+    busy=false;activeAction=null;renderControls();schedule();
+    if(["optimize","accept_optimization","discard_optimization"].includes(action))
+      $("optimizationProgress").textContent=optimizationTerminalMessage(result,errorMessage);
+  }
 }
 function renderControls(){
   const editing=state.stage==="edit",planning=busy&&activeAction==="plan";
@@ -117,7 +133,8 @@ function renderControls(){
   $("exportState").hidden=!editing;
   $("exportState").textContent=pending?"预览尚未应用，请先应用或取消":state.routes.some(r=>!r.exportable)?"存在不可导出的几何，请查看检查结果":state.routes.some(r=>r.warnings.length)?"可导出 · 存在约束提醒 / 未判定项":"可导出 · 结果已保存";
   $("applyEdit").disabled=busy||!pending;$("discardEdit").disabled=busy||!pending;
-  $("influence").disabled=busy||!!pending;
+  $("influence").disabled=busy;
+  renderV24Controls();
   document.querySelectorAll(".pipe-card select").forEach(node=>node.disabled=busy);
   $("showFolder").hidden=!state.saved;$("showFolder").disabled=busy;
   $("pendingInfo").hidden=!pending;
@@ -365,7 +382,7 @@ function draw(){
   ctx.clearRect(0,0,width,height);
   if(modelView){
     const components=[];
-    state.routes.forEach((route,i)=>components.push(...(i===selected&&previewComponents?previewComponents:route.components).map(c=>({...c,highlighted:i===selected}))));
+    state.routes.forEach((route,i)=>components.push(...(candidateComponents(i)||(i===selected&&previewComponents?previewComponents:route.components)).map(c=>({...c,highlighted:i===selected}))));
     try{modelView.draw({width,height,center,scale,pan,...basis()},components,-1,null,true);}
     catch(error){setStatus(error.message,"error");}
   }
@@ -375,6 +392,7 @@ function draw(){
     for(const guardian of pipe.guardians)pointMark(guardian.point,"#61849a",3);
   });
   drawEndpointCandidates();
+  drawWaypoints();
   if(state.stage==="edit"&&mode==="route"&&picked){pointMark(selectedPointPosition(),"#d29b36",6);drawMoveAxes();}
   if(state.stage==="edit"&&mode==="hose"&&state.routes[selected]){
     for(const handle of hoseHandles()){pointMark(handle.point,handle.kind==="move"?"#ad6553":"#d39e39",6,handle.kind==="move"?"整体滑动":handle.kind==="start"?"拉动起端":"拉动末端");}
@@ -386,13 +404,14 @@ function pick(x,y,onlyIndex=null){
   let best=null;
   state.routes.forEach((route,index)=>{
     if(onlyIndex!==null&&onlyIndex!==index)return;
-    const st=route.stations?.length===route.path.length?route.stations:stations(route.path);
-    for(let i=1;i<route.path.length;i++){
-      const a=project(route.path[i-1]),b=project(route.path[i]),d=[b[0]-a[0],b[1]-a[1]],dd=dot(d,d);
+    const path=index===selected&&pending?.kind==="batch"&&preview?preview:route.path;
+    const st=path===preview&&previewMarks?previewMarks:(route.stations?.length===route.path.length?route.stations:stations(route.path));
+    for(let i=1;i<path.length;i++){
+      const a=project(path[i-1]),b=project(path[i]),d=[b[0]-a[0],b[1]-a[1]],dd=dot(d,d);
       const t=dd?Math.max(0,Math.min(1,dot([x-a[0],y-a[1]],d)/dd)):0;
       const distance=Math.hypot(x-a[0]-t*d[0],y-a[1]-t*d[1]),depth=a[2]+t*(b[2]-a[2]);
       if(distance<Math.max(10,route.radius*scale+5)&&(!best||distance<best.distance-1||(Math.abs(distance-best.distance)<=1&&depth>best.depth))){
-        const station=st[i-1]+t*(st[i]-st[i-1]);best={index,distance,depth,station,point:at(route.path,station,st)};
+        const station=st[i-1]+t*(st[i]-st[i-1]);best={index,distance,depth,station,point:at(route.path,station,route.stations)};
       }
     }
   });return best;
@@ -413,7 +432,7 @@ canvas.addEventListener("contextmenu",event=>event.preventDefault());
 canvas.addEventListener("pointerdown",event=>{
   if(busy||gesture||![0,1,2].includes(event.button))return;
   event.preventDefault();const [x,y]=position(event);let handle=null,axis=null;
-  if(!pending&&state.stage==="edit"&&event.button===0){if(mode==="hose")handle=pickHoseHandle(x,y);else axis=pickAxis(x,y);}
+  if((!pending||pending.kind==="batch")&&state.stage==="edit"&&event.button===0){if(mode==="hose")handle=pickHoseHandle(x,y);else axis=pickAxis(x,y);}
   canvas.setPointerCapture(event.pointerId);
   gesture={kind:handle?"hose":axis?"edit":event.button===1?"pan":event.button===0?"orbit":"context",axis:axis?.name,handle:handle?.kind,
     start:[x,y],last:[x,y],pan:[...pan],pointer:event.pointerId,moved:false,delta:[0,0,0],
@@ -423,14 +442,13 @@ canvas.addEventListener("pointermove",event=>{
   if(busy)return;const[x,y]=position(event);
   if(!gesture){const hit=pick(x,y);if(hit){const i=state.pipes.findIndex(p=>p.pipe_id===state.routes[hit.index].pipe_id);if(inspected!==i)inspect(i);}
     if(state.stage==="configure"&&!endpointDraft)state.pipes.forEach((pipe,i)=>{if([pipe.start,pipe.goal].filter(Boolean).some(point=>{const p=project(point);return Math.hypot(x-p[0],y-p[1])<8;}))inspect(i);});
-    canvas.style.cursor=!pending&&state.stage==="edit"&&(mode==="hose"?pickHoseHandle(x,y):pickAxis(x,y))?"grab":hit||pickEndpointCandidate(x,y)?"pointer":"default";return;}
+    canvas.style.cursor=(!pending||pending.kind==="batch")&&state.stage==="edit"&&(mode==="hose"?pickHoseHandle(x,y):pickAxis(x,y))?"grab":hit||pickEndpointCandidate(x,y)?"pointer":"default";return;}
   if(event.pointerId!==gesture.pointer)return;
   const dx=x-gesture.start[0],dy=y-gesture.start[1];gesture.moved||=Math.hypot(dx,dy)>3;if(!gesture.moved)return;
   if(gesture.kind==="orbit"){orbitBy(x-gesture.last[0],y-gesture.last[1]);gesture.last=[x,y];}
   else if(gesture.kind==="pan")pan=[gesture.pan[0]+dx,gesture.pan[1]+dy];
   else if(gesture.kind==="edit"){
-    try{gesture.delta=dragDelta(dx,dy,gesture.axis);preview=bump(state.routes[selected].path,picked.station,gesture.delta,Number($("influence").value));
-      previewComponents=makePreviewComponents(state.routes[selected],preview,state.routes[selected].hose);
+    try{gesture.delta=dragDelta(dx,dy,gesture.axis);updateBatchPreview(gesture.delta);
       $("pickInfo").textContent=`${gesture.axis} 方向移动 ${norm(gesture.delta).toFixed(1)} mm · 拖动预览`;}
     catch(error){gesture.delta=[0,0,0];preview=null;previewComponents=null;setStatus(error.message,"error");}
   }else if(gesture.kind==="hose"){
@@ -450,22 +468,22 @@ canvas.addEventListener("pointerup",event=>{
   if(!gesture||gesture.pointer!==event.pointerId)return;
   const [x,y]=position(event),last=gesture;gesture=null;canvas.releasePointerCapture(event.pointerId);
   if(!last.moved&&last.candidate&&state.stage==="configure"){endpointSelect(last.candidate.id,{scroll:true});return;}
-  if(last.kind==="edit"&&last.moved&&norm(last.delta)>.05){pending={kind:"route",station:picked.station,delta:last.delta,influence:Number($("influence").value)};}
+  if(last.kind==="edit"&&last.moved&&norm(last.delta)>.05){commitDrag(last.delta);}
   else if(last.kind==="hose"&&last.moved&&last.hose){pending=last.hose;}
-  else if(!last.moved&&!pending&&state.stage==="edit"){
-    if(last.hit){selected=last.hit.index;picked=mode==="route"?last.hit:null;inspect(state.pipes.findIndex(p=>p.pipe_id===state.routes[selected].pipe_id));
+  else if(!last.moved&&(!pending||pending.kind==="batch")&&state.stage==="edit"){
+    if(last.hit&&(!pending||last.hit.index===selected)){selected=last.hit.index;picked=mode==="route"?identifyWaypoint(last.hit):null;inspect(state.pipes.findIndex(p=>p.pipe_id===state.routes[selected].pipe_id));
       $("pickInfo").hidden=false;$("pickInfo").textContent=mode==="route"?`${state.routes[selected].pipe_id} · 拖动 X / Y / Z 轴调整路径`:`${state.routes[selected].pipe_id} · 拖动胶管两端改长度，拖动中部滑动`;}
     else{picked=null;$("pickInfo").hidden=true;}
   }
-  if(pending)setStatus("拖动预览已准备好，点击“应用微调”进行局部重建与约束检查");
+  if(pending){persistEditDraft();setStatus("本轮编辑已暂存，可继续拖动 XYZ 或选择同一管上的其他点，完成后统一应用");}
   renderControls();renderParameters();schedule();
 });
-function cancelGesture(){gesture=null;preview=null;previewComponents=null;pending=null;$("pickInfo").hidden=!picked;renderControls();renderParameters();schedule();}
-canvas.addEventListener("pointercancel",cancelGesture);
+function cancelGesture(){gesture=null;preview=null;previewComponents=null;clearEditStorage();editUndo=[];pending=null;$("pickInfo").hidden=!picked;renderControls();renderParameters();schedule();}
+canvas.addEventListener("pointercancel",()=>{gesture=null;updateBatchPreview();schedule();});
 document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!busy)cancelGesture();});
 canvas.addEventListener("wheel",event=>{event.preventDefault();const[x,y]=position(event),factor=Math.exp(-event.deltaY*.001);pan=[x-width/2-(x-width/2-pan[0])*factor,y-height/2-(y-height/2-pan[1])*factor];scale=Math.max(.005,Math.min(50,scale*factor));schedule();},{passive:false});
 $("discardEdit").onclick=()=>{cancelGesture();setStatus("已取消本次预览");};
-$("applyEdit").onclick=()=>job("edit",{pipe_id:state.routes[selected].pipe_id,edit:pending},"正在应用微调并检查约束…");
+$("applyEdit").onclick=()=>job("edit",{pipe_id:state.routes[selected].pipe_id,edit:pending?.kind==="batch"?{...pending,settings:readEditSettings()}:pending},"正在应用微调并检查约束…");
 $("plan").onclick=()=>job("plan",{draft:endpointCapture(),specs:Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec])),parameters:Object.fromEntries(state.pipes.map(p=>[p.pipe_id,{...(p.edits||{})}]))},"正在生成规划，请等待最终工程路线…");
 $("exportCatia").onclick=()=>job("export",{},"正在生成 CATPart，请保持 CATIA 可用…");
 $("showFolder").onclick=()=>job("show_folder",{},"正在打开结果目录…");
@@ -501,7 +519,7 @@ $("sourceCancel").onclick=()=>$("sourceDialog").close();
 $("hangerDemo").onclick=()=>$("demoDialog").showModal();$("demoClose").onclick=()=>$("demoDialog").close();
 for(const name of ["route","hose"]){$(name+"Mode").onclick=()=>{mode=name;picked=null;$("routeMode").classList.toggle("active",name==="route");$("hoseMode").classList.toggle("active",name==="hose");$("influenceLabel").hidden=name==="hose";$("pickInfo").hidden=true;
   $("editHint").textContent=name==="route"?"点击管路选点，再拖动 X、Y、Z 轴。起终点、接口方向和挂点固定。":"点击选择一根管。拖动胶管端部改变长度，拖动中部沿管滑动；铝套长度固定并跟随。";renderControls();schedule();};}
-$("influence").oninput=()=>$("influenceValue").textContent=$("influence").value+" mm";
+$("influence").oninput=()=>$("influenceValue").textContent=$("influence").value+" mm（默认 200）";
 $("fit").onclick=fitView;for(const view of ["iso","xy","xz","yz"])$(view).onclick=()=>{setView(view);fitView();};
 
 async function refreshModels(){
@@ -553,6 +571,8 @@ async function init(){try{
     adoptState(await request("/api/state"));busy=false;renderAll();fitView();
     setStatus(current.status==="error"?current.message:(current.result?.message||"后台操作完成"),current.status==="error"?"error":"");
   }else setStatus(state.stage==="edit"?"已打开工程路线，可以微调或导出":"已读取当前工程输入，请确认规格后生成规划");
+offerDraftRecovery();
 }catch(error){busy=false;setStatus(error.message,"error");}}
+bindV24Controls();
 bindEndpointControls();
 init();

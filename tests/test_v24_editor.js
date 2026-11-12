@@ -1,0 +1,62 @@
+/* Behavioral regression for the shipped multi-drag state machine, no renderer. */
+"use strict";
+const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
+const root=path.resolve(__dirname,'..'),elements=new Map(),storage=new Map();
+function node(id){if(!elements.has(id))elements.set(id,{value:'',hidden:false,children:[],addEventListener(){},append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;}});return elements.get(id);}
+const route={pipe_id:'TEST',route_version:'v1',path:[[0,0,0],[600,0,0]],stations:[0,600],editLimits:[30,570],fixedIntervals:[],editor_waypoints:[],
+  editGeometry:[{type:'line',start:[0,0,0],end:[600,0,0],length:600,startStation:0}],
+  components:[{kind:'aluminum',start_s:0,end_s:600,path:[[0,0,0],[600,0,0]]}]};
+const scope={assert,console,structuredClone,$:node,crypto:require('node:crypto').webcrypto,
+  localStorage:{getItem:k=>storage.get(k)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
+  state:{stage:'edit',routes:[route],pipes:[]},selected:0,pending:null,picked:{index:0,point:[150,0,0],station:150},preview:null,previewComponents:null,
+  gesture:null,busy:false,activeAction:null,setStatus(){},schedule(){},renderControls(){},
+  element:()=>node('element'+Math.random()),request(){},job(){},pointMark(){}};
+vm.createContext(scope);
+for(const name of ['interaction.js','v24.js'])vm.runInContext(fs.readFileSync(path.join(root,'pipe_ui/static',name),'utf8'),scope,{filename:name});
+vm.runInContext(`
+ schedule=()=>{};
+ $('influence').value=100;$('waypointTolerance').value=0.1;$('maxDeviation').value=10;bindV24Controls();
+ commitDrag([3,0,0]);commitDrag([0,5,0]);commitDrag([0,0,7]);
+ assert.equal(pending.points.length,1);assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
+ const firstId=pending.points[0].id;
+ picked={index:0,point:[280,0,0],station:280};commitDrag([0,-5,0]);
+ assert.equal(pending.points.length,2);assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
+ $('undoEdit').onclick();assert.equal(pending.points.length,1);
+ assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
+ persistEditDraft();pending=null;editUndo=[];$('restoreEditDraft').onclick();
+ assert.equal(pending.points[0].id,firstId);assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
+ const i=previewMarks.indexOf(150);assert(i>=0);assert(Math.hypot(...sub(preview[i],[153,5,7]))<1e-8);
+ assert.deepEqual(Array.from(preview[0]),[0,0,0]);assert.deepEqual(Array.from(preview.at(-1)),[600,0,0]);
+ state.routes[0].route_version='v2';offerDraftRecovery();assert.equal($('draftRecovery').hidden,true);
+ console.log('v2.4 XYZ accumulation, multi-point, undo, draft restore and preview checks passed');
+`,scope);
+
+const app=fs.readFileSync(path.join(root,'pipe_ui/static/app.js'),'utf8');
+const progressSource=app.match(/function updateProgress\(jobInfo=currentJob\)\{[\s\S]*?\n\}/)?.[0];
+const terminalSource=app.match(/function optimizationTerminalMessage\(result,errorMessage=""\)\{[\s\S]*?\n\}/)?.[0];
+assert.ok(progressSource&&terminalSource,'optimization progress handlers are present');
+vm.runInContext(progressSource+'\n'+terminalSource,scope,{filename:'optimization-progress.js'});
+scope.busy=true;scope.activeAction='optimize';
+scope.updateProgress({status:'running',progress:{message:'正在检查第 3 个候选'}});
+assert.equal(node('optimizationProgress').textContent,'正在检查第 3 个候选');
+scope.updateProgress({status:'done',result:{message:'候选已通过整根校核，请比较预览后接受或放弃'}});
+assert.equal(node('optimizationProgress').textContent,'候选已通过整根校核，请比较预览后接受或放弃');
+scope.updateProgress({status:'error',message:'未找到可行路线'});
+assert.equal(node('optimizationProgress').textContent,'局部优化未完成：未找到可行路线');
+scope.busy=false;scope.activeAction=null;scope.updateProgress();
+assert.equal(node('optimizationProgress').textContent,'局部优化未完成：未找到可行路线','idle polling leaves the terminal optimization message intact');
+assert.equal(scope.optimizationTerminalMessage({result:{message:'已接受局部优化，并保存路线与成本清单'}}),
+  '已接受局部优化，并保存路线与成本清单');
+assert.equal(scope.optimizationTerminalMessage(null,'已取消局部优化'),'优化操作未完成：已取消局部优化');
+assert.match(app,/optimizationProgress"\)\.textContent=optimizationTerminalMessage\(result,errorMessage\)/,
+  'job cleanup assigns an explicit final optimization message');
+scope.state.optimization_candidate={report:{before_length_mm:600,after_length_mm:601,before_bends:12,after_bends:4,
+  max_observed_deviation_mm:3,waypoint_max_error_mm:0.08,path_issues_before:8,path_issues_after:0,
+  all_warnings_before_count:3,all_warnings_after_count:1,
+  settings_relaxed:{tolerance_mm:{requested:0.1,effective:0.5}},
+  warnings_after:['缺少铝套尺寸']}};
+scope.renderV24Controls();
+assert.match(node('optimizationSummary').textContent,/路线问题 8→0 项/);
+assert.match(node('optimizationSummary').textContent,/途径点最大误差 0\.08 mm/);
+assert.match(node('optimizationSummary').textContent,/途径点容差 0\.1→0\.5 mm/);
+assert.match(node('optimizationSummary').textContent,/仍有提醒：缺少铝套尺寸/);

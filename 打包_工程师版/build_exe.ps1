@@ -27,7 +27,7 @@ if (-not (Test-Path -LiteralPath $Python)) {
     throw "找不到 OCC Python：$Python。请用 -Python 指定实际解释器。"
 }
 
-& $Python -c "import OCC, numpy, shapely, matplotlib, win32com, pycatia; print('依赖检查通过')"
+& $Python -c "import OCC, numpy, shapely, matplotlib, win32com, pycatia, openpyxl; print('依赖检查通过')"
 if ($LASTEXITCODE -ne 0) { throw "OCC Python 的项目依赖检查失败。" }
 
 & $Python -m pip install "pyinstaller>=6.16,<7"
@@ -82,11 +82,14 @@ foreach ($name in $(if ($SkipExamplePoints) { @() } else { @("multi_pipe_config_
 @("请将待转换的 CATPart/CATProduct 放在此目录，或直接在工作台选择环境模型。", "需要 CATIA 时，工程师电脑仍须安装 CATIA。") |
     Set-Content -LiteralPath (Join-Path $publishApp "upload\使用说明.txt") -Encoding UTF8
 
+& $Python (Join-Path $packageRoot "prepare_v24_examples.py") $outputPath
+if ($LASTEXITCODE -ne 0) { throw "v2.4 示例输入准备失败。" }
+
 $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
 }
-foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md")) {
+foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md")) {
     $versionGuide = Join-Path $packageRoot $guideName
     if (Test-Path -LiteralPath $versionGuide) {
         Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force

@@ -229,3 +229,7 @@ aside:not(.editing-workspace) { grid-template-rows: minmax(230px,1.8fr) minmax(1
 .direction-error { font-size: 12px; color: #a33e20; line-height: 1.6; }
 #directionReverse[aria-pressed="true"] { border-color: #bb9b55; background: #fff3d7; }
 @media(max-width:960px) { .reference-actions { flex-wrap: wrap; gap: 2px; } .endpoint-slots { gap: 5px; } .endpoint-slot { padding: 7px; } }
+/* v2.4 editing and costing controls */
+#editPanel input[type=number]{width:100%;padding:6px;border:1px solid var(--border,#ccd3d6);border-radius:4px}
+.waypoint-row{display:flex;gap:4px;margin-top:5px}.waypoint-row button:first-child{flex:1;text-align:left;font-size:11px}
+#costDialog{width:min(1200px,94vw);max-width:94vw;max-height:88vh;overflow:auto}#costDialog table{width:100%;border-collapse:collapse;font-size:12px}#costDialog th,#costDialog td{padding:8px;border-bottom:1px solid #cbd5df;text-align:left;white-space:nowrap}#costDialog input:not([type=checkbox]),#costDialog select{max-width:160px;padding:5px}#costDialog label{display:inline-block;margin:8px}.table-scroll{overflow:auto;margin:12px 0}#optimizationProgress{font-size:12px}#optimizationPanel{padding:12px}

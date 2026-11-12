@@ -30,6 +30,8 @@ from .engineering import (COVERS, SADDLES, config_payload, default_hose, with_sp
 from .models import ModelStore
 from .environment import parts_in, write_manifest, copy_inputs, input_signature, validate_rule
 from .endpoint_drafts import from_config, validate_draft, build_config, merge_candidates
+from .costing import default_prices, validate_prices, build_costs, route_version, export_xlsx
+from .editing import optimize_route, waypoint_report
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
@@ -129,6 +131,10 @@ class Workbench:
         self.error = None
         self.planning_process = None
         self.pending_environment_source = None
+        prices_path = OUTPUT / "prices.json"
+        self.prices = validate_prices(read_json(prices_path)) if prices_path.is_file() else default_prices()
+        self.optimization_candidate = None
+        self.cancel_optimization = threading.Event()
 
     def _part_rule(self, name):
         """返回一个环境文件的完整规则，供页面和规划进程共用。"""
@@ -184,6 +190,9 @@ class Workbench:
             pipes = list(self.config.pipes) if self.config else []
             lookup = {p.pipe_id: p for p in pipes}
             return {"token": self.token, "revision": self.revision, "stage": self.stage,
+                    "prices": copy.deepcopy(getattr(self, "prices", default_prices())),
+                    "costs": build_costs(self.routes, self.config, getattr(self, "prices", default_prices())),
+                    "optimization_candidate": self._candidate_view(),
                     "model_name": self.model_dir.name,
                     "point_source": self.point_source,
                     "endpoint_draft": copy.deepcopy(self._draft()),
@@ -214,6 +223,10 @@ class Workbench:
             if args.get("revision", self.revision) != self.revision:
                 raise ValueError("页面数据已更新，请刷新后再操作")
             self.job = {"status": "running", "message": name, "action": name, "started_at": time.time()}
+            if name == "optimize":
+                self.cancel_optimization.clear()
+            elif name not in {"accept_optimization", "discard_optimization", "cost_export", "prices", "show_folder"}:
+                self.optimization_candidate = None
             self.executor.submit(self._execute, name, args)
         return {"accepted": True}
 
@@ -574,6 +587,9 @@ class Workbench:
             self.models = ModelStore(model_dir, OUTPUT / "mesh_cache")
             self.models.start()
         self.config, self.routes, self.stage = config, updated, "edit"
+        self.prices = validate_prices(data.get("prices", default_prices()))
+        for route in self.routes:
+            route["route_version"] = route_version(route)
         self.endpoint_draft = draft
         self.point_source = data.get("point_source", "已保存工程（未记录点来源）")
         self.part_rules = data.get("part_rules", {})
@@ -631,6 +647,10 @@ class Workbench:
         selections = {p.pipe_id: args.get("specs", {}).get(p.pipe_id, p.pipe_spec) for p in base_config.pipes}
         edits = {key: value for key, value in args.get("parameters", {}).items() if key in selected_ids}
         config = with_specs(base_config, selections, edits)
+        for pipe in config.pipes:
+            for entry in pipe.pipe_segments:
+                if float(entry.get("hose_length_mm", 100)) < 100 or float(entry.get("min_length_mm", 100)) < 100:
+                    raise ValueError("旧配置胶管不足 100 mm，请将胶管长度下限设为至少 100 后重新生成")
         for row in draft["pipes"]:
             pipe = next((p for p in config.pipes if p.pipe_id == row["pipe_id"]), None)
             if pipe is not None:
@@ -700,6 +720,7 @@ class Workbench:
         self._save_environment_rules()
         with self.lock:
             self.job["progress"] = {"message": "正在校核并保存最终路线", "completed": len(updated), "total": len(config.pipes)}
+        write_json(run_dir / "material_costs.json", build_costs(updated, config, self.prices))
         self.save_project(OUTPUT / "sessions" / run_id)
         return {"message": "规划完成，已显示最终工程路线"}
 
@@ -734,10 +755,83 @@ class Workbench:
         self.save_project(OUTPUT / "sessions" / ("edit_"+stamp()))
         return {"message": "修改已应用，约束警告已更新"}
 
+    def _candidate_view(self):
+        candidate = getattr(self, "optimization_candidate", None)
+        if not candidate:
+            return None
+        pipe = next(p for p in self.config.pipes if p.pipe_id == candidate["pipe_id"])
+        return {"route": route_view(candidate, pipe), "report": candidate["optimization_report"]}
+
+    def do_optimize(self, args):
+        if self.stage != "edit" or getattr(self, "environment_dirty", False):
+            raise ValueError("请先生成与当前环境对应的工程路线")
+        route = next(r for r in self.routes if r["pipe_id"] == args["pipe_id"])
+        pipe = next(p for p in self.config.pipes if p.pipe_id == args["pipe_id"])
+        def progress(message):
+            with self.lock:
+                self.job["progress"] = {"message": message}
+        self.optimization_candidate = None
+        candidate = optimize_route(route, pipe, self.models_by_pipe.get(pipe.pipe_id), self.routes,
+                                   self.config, args.get("settings"), self.cancel_optimization.is_set, progress)
+        if self.cancel_optimization.is_set():
+            raise ValueError("已取消局部优化，原路线保留")
+        candidate["optimization_source_version"] = route_version(route)
+        self.optimization_candidate = candidate
+        report = candidate["optimization_report"]
+        relaxed = report["settings_relaxed"]
+        settings_text = "；放宽偏好："+"、".join(
+            f"{ {'tolerance_mm':'途径点容差','max_deviation_mm':'额外偏移','influence_mm':'影响范围'}[key] } "
+            f"{values['requested']:g}→{values['effective']:g} mm"
+            for key, values in relaxed.items()) if relaxed else ""
+        message = (f"候选已通过整根校核；路线问题 {report['path_issues_before']}→"
+                   f"{report['path_issues_after']} 项，仍有 {report['all_warnings_after_count']} 项提示"
+                   f"{settings_text}；请比较预览后接受或放弃")
+        return {"message": message}
+
+    def do_accept_optimization(self, args):
+        candidate = getattr(self, "optimization_candidate", None)
+        if candidate is None or getattr(self, "environment_dirty", False):
+            raise ValueError("没有可接受的优化候选")
+        current = next(r for r in self.routes if r["pipe_id"] == candidate["pipe_id"])
+        if route_version(current) != candidate["optimization_source_version"]:
+            raise ValueError("路线已改变，请重新优化")
+        updated = [copy.deepcopy(candidate if r is current else r) for r in self.routes]
+        check_pairs(updated, self.config)
+        chosen = next(r for r in updated if r["pipe_id"] == candidate["pipe_id"])
+        if not chosen["formal_valid"] or not chosen["exportable"]:
+            raise ValueError("候选校核未通过，原路线保留")
+        self.routes = updated
+        self.optimization_candidate = None
+        self.save_project(OUTPUT / "sessions" / ("optimized_"+stamp()))
+        return {"message": "已接受局部优化，并保存路线与成本清单"}
+
+    def do_discard_optimization(self, args):
+        self.optimization_candidate = None
+        return {"message": "已放弃候选，原路线保留"}
+
+    def do_prices(self, args):
+        self.prices = validate_prices(args["prices"])
+        write_json(OUTPUT / "prices.json", self.prices)
+        if self.routes:
+            self.save_project(OUTPUT / "sessions" / ("priced_"+stamp()))
+        return {"message": "价格表已保存，已按当前路线生成新清单，历史清单保留"}
+
+    def do_cost_export(self, args):
+        if not self.routes:
+            raise ValueError("请先生成路线")
+        folder = self.save_project(OUTPUT / "exports" / ("cost_"+stamp()))
+        file = folder / "材料与成本清单.xlsx"
+        export_xlsx(build_costs(self.routes, self.config, self.prices), file)
+        self.cost_download = file
+        return {"message": "材料与成本清单已保存", "download": "/api/cost-download", "folder": str(folder)}
+
     def save_project(self, folder):
         folder = Path(folder)
+        for route in self.routes:
+            route["route_version"] = route_version(route)
+        prices = getattr(self, "prices", default_prices())
         project = {"config": config_payload(self.config), "model_dir": str(self.model_dir),
-                   "schema_version": "2.1", "endpoint_draft": copy.deepcopy(self._draft()),
+                   "schema_version": "2.4", "prices": copy.deepcopy(prices), "endpoint_draft": copy.deepcopy(self._draft()),
                    "point_source": self.point_source,
                    "part_rules": self._environment_rules() if hasattr(self, "models") else {},
                    "environment_signature": input_signature(self.model_dir),
@@ -746,6 +840,7 @@ class Workbench:
                    "export_policy": "constraint_warnings_allowed"}
         write_json(folder / "ui_project.json", project)
         write_json(folder / "routes_engineered.json", {"routes": self.routes})
+        write_json(folder / "material_costs.json", build_costs(self.routes, self.config, prices))
         self.saved = str(folder)
         self.result_project = str((folder / "ui_project.json").resolve())
         return folder
@@ -807,7 +902,9 @@ class Handler(BaseHTTPRequestHandler):
                 for item in payload["items"]:
                     item.update(app._part_rule(item["name"]))
                 return self.json(payload)
-            if path.startswith("/api/model/"):
+            if path == "/api/cost-download":
+                file = getattr(app, "cost_download", None)
+            elif path.startswith("/api/model/"):
                 file = app.models.mesh_path(path.rsplit("/", 1)[-1])
             else:
                 file = STATIC / ("index.html" if path == "/" else path.lstrip("/"))
@@ -837,10 +934,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("请求大小无效")
             args = json.loads(self.rfile.read(size))
             action = urlparse(self.path).path.removeprefix("/api/")
+            if action == "cancel_optimization":
+                app.cancel_optimization.set()
+                return self.json({"message": "正在取消优化"})
             if action not in {"catia_sources", "import_catia", "choose_model", "choose_model_selection", "add_part", "update_part",
                               "update_part_rule", "open_project", "configure", "resume_result", "plan",
                               "edit", "export", "show_folder", "reference_sources", "reference_import",
-                              "update_draft", "save_draft"}:
+                              "update_draft", "save_draft", "optimize", "accept_optimization",
+                              "discard_optimization", "prices", "cost_export"}:
                 return self.json({"error": "未知操作"}, 404)
             self.json(app.submit(action, args), 202)
         except (ValueError, KeyError) as exc:

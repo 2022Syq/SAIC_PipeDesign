@@ -18,8 +18,8 @@ COMPONENT_COLORS = {
     "sleeve": "#c5a12a",
 }
 
-DEFAULT_HOSE_LENGTH_OPTIONS_MM = (30.0, 75.0)
-DEFAULT_HOSE_LENGTH_MM = 30.0
+DEFAULT_HOSE_LENGTH_OPTIONS_MM = (100.0,)
+DEFAULT_HOSE_LENGTH_MM = 100.0
 DEFAULT_SLEEVE_LENGTH_MM = 30.0
 
 
@@ -142,11 +142,11 @@ def build_hose_layout(
 
         requested_min = raw.get("min_length_mm", raw.get("hose_length_requirement_mm", default_hose_length_mm))
         minimum_length = _number(requested_min, f"PIPE_SEGMENTS[{index}].min_length_mm", minimum=0.0)
-        allowed_options = tuple(float(value) for value in raw.get("length_options_mm", default_hose_length_options_mm))
-        if minimum_length not in allowed_options:
-            raise ValueError(
-                f"PIPE_SEGMENTS[{index}].min_length_mm must be one of {allowed_options} mm"
-            )
+        if minimum_length < 100 and not allow_constraint_warnings:
+            raise ValueError(f"PIPE_SEGMENTS[{index}].min_length_mm must be >= 100 mm")
+        # Legacy lengths remain visible when opening a draft, but cannot lower
+        # the product's hard minimum or be exported as a compliant component.
+        minimum_length = max(100.0, minimum_length)
         hose_length = _number(raw.get("hose_length_mm", minimum_length), f"PIPE_SEGMENTS[{index}].hose_length_mm",
                               minimum=1e-6 if allow_constraint_warnings else minimum_length)
         if hose_length < minimum_length:

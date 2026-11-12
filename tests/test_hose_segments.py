@@ -23,10 +23,10 @@ class HoseSegmentTests(unittest.TestCase):
             x_sections=[{'polys': [box(-1000, -1000, 1000, 1000)]}],
             y_sections=[{'polys': [box(-1000, -1000, 1000, 1000)]}],
             required_clearance=0., reserved_routes=[{
-                'path': [[100., 13., 0.], [200., 13., 0.]], 'radius': 7.5,
+                'path': [[200., 13., 0.], [400., 13., 0.]], 'radius': 7.5,
             }],
         )
-        path = np.array([[0., 0., 0.], [300., 0., 0.]])
+        path = np.array([[0., 0., 0.], [600., 0., 0.]])
         entry = {'core_spec': 'metal_9', 'cover_spec': 'hose_8DE3'}
         segments = [{'type': 'line', 'start': path[0].tolist(), 'end': path[1].tolist()}]
         automatic = main3._build_hose_layout_for_route(
@@ -56,7 +56,7 @@ class HoseSegmentTests(unittest.TestCase):
         self.assertAlmostEqual(clipped[0]["end"][0], 100.0)
         self.assertAlmostEqual(clipped[1]["angle_deg"], math.degrees(30.0 / 50.0))
 
-    def test_default_center_layout_uses_30_mm_hose_and_two_30_mm_sleeves(self):
+    def test_default_center_layout_uses_100_mm_hose_and_two_30_mm_sleeves(self):
         layout = build_hose_layout(
             300.0,
             [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}],
@@ -68,25 +68,25 @@ class HoseSegmentTests(unittest.TestCase):
             "aluminum", "sleeve", "hose", "sleeve", "aluminum",
         ])
         hose = next(item for item in layout["components"] if item["kind"] == "hose")
-        self.assertEqual(hose["length_mm"], 30.0)
-        self.assertAlmostEqual(hose["start_s"], 135.0)
-        self.assertAlmostEqual(hose["end_s"], 165.0)
+        self.assertEqual(hose["length_mm"], 100.0)
+        self.assertAlmostEqual(hose["start_s"], 100.0)
+        self.assertAlmostEqual(hose["end_s"], 200.0)
         self.assertTrue(all(item["outer_radius"] == 7.5 for item in layout["components"] if item["kind"] == "sleeve"))
 
-    def test_75_mm_option_and_manual_position_are_preserved(self):
+    def test_arbitrary_length_above_100_and_manual_position_are_preserved(self):
         layout = build_hose_layout(
             300.0,
             [{
                 "core_spec": "metal_9", "cover_spec": "hose_8DE3",
-                "min_length_mm": 75.0, "hose_length_mm": 80.0,
+                "min_length_mm": 100.0, "hose_length_mm": 110.0,
                 "sleeve_length_mm": 30.0, "position_s_mm": 180.0,
             }],
             SPECS,
             [{"type": "line", "start": [0, 0, 0], "end": [300, 0, 0]}],
         )
         hose = next(item for item in layout["components"] if item["kind"] == "hose")
-        self.assertAlmostEqual(hose["start_s"], 140.0)
-        self.assertAlmostEqual(hose["end_s"], 220.0)
+        self.assertAlmostEqual(hose["start_s"], 125.0)
+        self.assertAlmostEqual(hose["end_s"], 235.0)
         self.assertEqual(hose["position_mode"], "manual_s")
         self.assertAlmostEqual(layout["position_s_mm"], 180.0)
         self.assertAlmostEqual(layout["position_ratio"], 0.6)
@@ -102,39 +102,40 @@ class HoseSegmentTests(unittest.TestCase):
             better_arc,
         ]
         result = build_hose_layout(
-            139.800, [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}], SPECS, segments,
+            239.800, [{"core_spec": "metal_9", "cover_spec": "hose_8DE3"}], SPECS, segments,
         )
         self.assertFalse(result["valid"])
         hard_item = next(item for item in result["hard_failures"] if item["rule"] == "hose_bend_radius")
         self.assertEqual(hard_item["action"], "search_position_or_reject")
-        self.assertAlmostEqual(hard_item["minimum_actual_radius_mm"], 40.0)
+        self.assertAlmostEqual(hard_item["minimum_actual_radius_mm"], 49.0)
 
         manual = build_hose_layout(
-            139.800,
-            [{"core_spec": "metal_9", "cover_spec": "hose_8DE3", "position_s_mm": 62.831853}],
+            239.800,
+            [{"core_spec": "metal_9", "cover_spec": "hose_8DE3", "position_s_mm": 85.0}],
             SPECS,
             segments,
         )
         hose = next(item for item in manual["components"] if item["kind"] == "hose")
-        self.assertAlmostEqual((hose["start_s"] + hose["end_s"]) / 2.0, 62.831853)
+        self.assertAlmostEqual((hose["start_s"] + hose["end_s"]) / 2.0, 85.0)
         self.assertTrue(any(item["rule"] == "hose_bend_radius" for item in manual["hard_failures"]))
 
     def test_automatic_hose_position_moves_clear_of_an_undersized_bend(self):
         radius = 40.0
         arc_length = math.pi * radius / 2.0
-        path = np.array([[0., 0., 0.], [100. + arc_length + 100., 0., 0.]])
+        path = np.array([[0., 0., 0.], [200. + arc_length + 200., 0., 0.]])
         segments = [
-            {"type": "line", "start": [0., 0., 0.], "end": [100., 0., 0.]},
-            {"type": "arc", "center": [100., 40., 0.], "radius": radius,
-             "angle_deg": 90., "start": [100., 0., 0.], "end": [140., 40., 0.]},
-            {"type": "line", "start": [140., 40., 0.], "end": [240., 40., 0.]},
+            {"type": "line", "start": [0., 0., 0.], "end": [200., 0., 0.]},
+            {"type": "arc", "center": [200., 40., 0.], "radius": radius,
+             "angle_deg": 90., "start": [200., 0., 0.], "end": [240., 40., 0.]},
+            {"type": "line", "start": [240., 40., 0.], "end": [440., 40., 0.]},
         ]
         entry = {"core_spec": "metal_9", "cover_spec": "hose_8DE3"}
         layout = main3._build_hose_layout_for_route(
             path, [entry], SPECS, segments, {"pipe_radius": 4.5}, None,
         )
         self.assertTrue(layout["valid"], layout)
-        self.assertEqual(layout["position_s_mm"], 45.0)
+        self.assertGreaterEqual(layout["position_s_mm"], 80.0)
+        self.assertLessEqual(layout["position_s_mm"], 150.0)
         self.assertTrue(any(item["rule"] == "hose_position_auto_shifted" for item in layout["warnings"]))
 
     def test_total_span_over_route_falls_back_to_full_aluminum(self):
@@ -158,7 +159,7 @@ class HoseSegmentTests(unittest.TestCase):
                 [{"core_spec": "metal_9", "cover_spec": "hose_11DE3"}],
                 {**SPECS, "hose_11DE3": {"kind": "hose", "outer_diameter": 19.0, "minimum_bend_radius": 60.0}},
             )
-        with self.assertRaisesRegex(ValueError, "one of"):
+        with self.assertRaisesRegex(ValueError, ">= 100"):
             build_hose_layout(
                 300.0,
                 [{"core_spec": "metal_9", "cover_spec": "hose_8DE3", "min_length_mm": 40.0}],
