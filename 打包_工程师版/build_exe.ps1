@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布_v3"
+    [string]$PublishFolder = "发布_v3_连接曲线"
 )
 
 $ErrorActionPreference = "Stop"

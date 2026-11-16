@@ -70,7 +70,7 @@ def make_segment(control_points, **metadata):
 
 
 def catia_quintic(start, end, start_tangent, end_tangent, tensions=(1., 1.), **metadata):
-    """CATIA R2020 two-point explicit tangent Spline, verified by IGES poles.
+    """CATIA R2020 G1 Connect (also two-point Spline), verified by IGES poles.
 
     This is the quintic Hermite polynomial with zero third derivatives at both
     ends. CATIA scales each endpoint derivative by chord length × tension.

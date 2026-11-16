@@ -3,7 +3,7 @@ import math
 
 import pytest
 
-from catia_v3 import (component_dimensions, native_spline_definition,
+from catia_v3 import (component_dimensions, native_connect_definition,
                       audit_native_readback, curvature_with_control_uncertainty)
 from hose_spline import catia_quintic, fit_planar_hose
 from main4 import create_catia_part, validate_catia_route_geometry, sleeve_back_reports
@@ -23,17 +23,32 @@ def valid_route():
             "component_segments": components, "ui_environment_checked": True}
 
 
-def test_native_mapping_matches_real_r2020_control_net():
-    spline = catia_quintic([10,20,30], [140,70,30], [1,.3,0], [.2,1,0], (.8,1.4))
-    # Exact IGES 126 controls emitted by the real R2020 native feature.
-    observed = [[10,20,30], [31.34556224,26.40366867,30],
-                [63.64559676,25.36332345,30], [106.9001036,16.87896433,30],
-                [132.3515713,31.75785651,30], [140,70,30]]
+@pytest.mark.parametrize("start,end,ta,tb,tensions,observed", [
+    ([0,0,0], [100,100,0], [1,0,0], [0,1,0], (1.,1.),
+     [[0,0,0], [28.28427125,0,0], [56.81980515,14.39339828,0],
+      [85.60660172,43.18019485,0], [100,71.71572875,0], [100,100,0]]),
+    ([10,20,30], [140,70,30], [1,.3,0], [.2,1,0], (.8,1.4),
+     [[10,20,30], [31.34556224,26.40366867,30],
+      [63.64559676,25.36332345,30], [106.9001036,16.87896433,30],
+      [132.3515713,31.75785651,30], [140,70,30]]),
+    ([0,0,0], [100,0,0], [1,0,0], [1,0,0], (1.,1.),
+     [[0,0,0], [20,0,0], [40,0,0], [60,0,0], [80,0,0], [100,0,0]]),
+    ([10,20,30], [130,80,150], [1,0,1], [0,1,1], (.8,1.4),
+     [[10,20,30], [30.3646753,20,50.3646753],
+      [62.91025971,21.63568184,69.54594155],
+      [107.6367532,24.90704551,87.54379874],
+      [130,44.36181823,114.3618182], [130,80,150]]),
+], ids=["quarter", "unequal_tensions", "straight", "spatial"])
+def test_native_mapping_matches_real_r2020_connect_control_net(start,end,ta,tb,tensions,observed):
+    spline = catia_quintic(start,end,ta,tb,tensions)
+    # Measured AddNewConnect G1/G1 IGES 126 controls, orientations (1,1).
+    # Source: outputs/v3_validation/connect_curve/probe_report.json, 2026-11-16.
+    # Spatial mapping evidence does not imply that this sample passes planarity.
     assert max(math.dist(a,b) for a,b in zip(spline["control_points"], observed)) < 5e-8
-    native_spline_definition(spline)
+    native_connect_definition(spline)
     spline["control_points"][2][0] += .1
     with pytest.raises(ValueError, match="control net"):
-        native_spline_definition(spline)
+        native_connect_definition(spline)
 
 
 def test_v3_export_independently_checks_native_hose_and_immutable_reference():
@@ -133,12 +148,55 @@ def test_readback_checks_all_control_points_not_only_endpoints(tmp_path):
     spline = catia_quintic([0,0,0],[100,100,0],[1,0,0],[0,1,0])
     path = tmp_path/"native.igs"
     _iges(path,spline["control_points"])
-    assert audit_native_readback(path,[("NativeSpline",spline)])[0]["valid"]
+    report = audit_native_readback(path,[("NativeConnect",spline)])[0]
+    assert report["valid"]
+    # IGES alone cannot certify a native CATIA feature type, even with identical geometry.
+    assert "feature_type" not in report
     wrong = copy.deepcopy(spline["control_points"])
     wrong[2][1] += .02
     _iges(path,wrong)
     with pytest.raises(RuntimeError,match="control-net"):
-        audit_native_readback(path,[("NativeSpline",spline)])
+        audit_native_readback(path,[("NativeConnect",spline)])
+
+
+def test_readback_rejects_real_connect_with_reversed_second_orientation(tmp_path):
+    spline = catia_quintic([0,0,0],[100,100,0],[1,0,0],[0,1,0])
+    # Real Connect created with orientations (1,-1); endpoints still coincide.
+    observed = [[0,0,0], [28.28427125,0,0], [56.81980515,35.60660172,0],
+                [85.60660172,106.8198052,0], [100,128.2842712,0], [100,100,0]]
+    path = tmp_path/"reversed_connect.igs"
+    _iges(path, observed)
+    with pytest.raises(RuntimeError,match="control-net"):
+        audit_native_readback(path,[("NativeConnect",spline)])
+
+
+def test_readback_endpoint_limit_is_stricter_than_control_net_matching(tmp_path):
+    spline = catia_quintic([0,0,0],[100,100,0],[1,0,0],[0,1,0])
+    # Translate every pole equally: the tangent is unchanged and the control
+    # net matches within 2e-5 mm, but the endpoint exceeds its 1e-5 mm limit.
+    shifted = [[x,y,z+1.5e-5] for x,y,z in spline["control_points"]]
+    error = max(math.dist(a,b) for a,b in zip(shifted,spline["control_points"]))
+    assert 1e-5 < error < 2e-5
+    path = tmp_path/"shifted_endpoints.igs"
+    _iges(path,shifted)
+    with pytest.raises(RuntimeError,match="endpoint/G1"):
+        audit_native_readback(path,[("NativeConnect",spline)])
+
+
+def test_readback_tangent_limit_rejects_small_pole_error_at_low_tension(tmp_path):
+    spline = catia_quintic([0,0,0],[100,0,0],[1,0,0],[1,0,0],(1e-5,1e-5))
+    path = tmp_path/"low_tension.igs"
+    _iges(path,spline["control_points"])
+    assert audit_native_readback(path,[("NativeConnect",spline)])[0]["valid"]
+    changed = copy.deepcopy(spline["control_points"])
+    changed[1][1] += 1e-6
+    assert changed[0] == spline["start"] and changed[-1] == spline["end"]
+    assert max(math.dist(a,b) for a,b in zip(changed,spline["control_points"])) < 2e-5
+    # A tiny change of a pole close to its endpoint causes a material angle.
+    assert math.degrees(math.atan2(changed[1][1],changed[1][0])) > 1e-4
+    _iges(path,changed)
+    with pytest.raises(RuntimeError,match="endpoint/G1"):
+        audit_native_readback(path,[("NativeConnect",spline)])
 
 
 def test_readback_curvature_uncertainty_is_not_silently_discarded():

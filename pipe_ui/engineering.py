@@ -358,10 +358,10 @@ RULE_NAMES = {
     "bend_spacing": "弯间直线段不足", "hose_bend_radius": "胶管弯曲半径不足",
     "hose_length": "胶管长度小于配置下限", "hose_local_clearance": "胶管或铝套与环境干涉",
     "weld_spacing": "相邻焊点距离不足", "valve_straight": "阀座至弯管距离不足",
-    "aluminum_sleeve_axis_clearance": "铝套轴线操作空间不足",
+    "aluminum_sleeve_axis_clearance": "铝套轴线周边操作空间不足",
     "aluminum_sleeve_back_length": "铝套背部直线不足",
     "aluminum_sleeve_back_length_missing": "铝套背部直线尺寸未提供，无法判定",
-    "aluminum_sleeve_clearance_unchecked": "铝套轴线操作空间未校核",
+    "aluminum_sleeve_clearance_unchecked": "铝套轴线周边操作空间未校核",
     "hose_position_auto_shifted": "自动规划已调整胶管初始位置",
 }
 
@@ -499,9 +499,10 @@ def parameter_rows(pipe, route=None):
     row("铝套背部直线段", min((s["actual_mm"] for s in back_values), default=None),
         recommended=value("sleeve_back_recommended", back[0]), minimum=value("sleeve_back_minimum", back[1]),
         cell=f"R{rowno}", recommended_key="sleeve_back_recommended", minimum_key="sleeve_back_minimum")
-    row("铝套轴线操作空间", (route or {}).get("constraint_report", {}).get("aluminum_sleeve_axis_clearance_actual"),
+    row("铝套轴线周边操作空间（最小净距）", (route or {}).get("constraint_report", {}).get("aluminum_sleeve_axis_clearance_actual"),
         recommended=value("sleeve_axis_clearance_recommended", 80.), minimum=value("sleeve_axis_clearance_minimum", 65.), cell="T2",
         recommended_key="sleeve_axis_clearance_recommended", minimum_key="sleeve_axis_clearance_minimum")
+    rows[-1]["source"] += "；沿直铝套轴线取样，到环境硬障碍截线的最小距离，未扣铝套外半径。默认低于65 mm硬失败，65至不足80 mm为推荐警告；不是铝套长度或共面误差。"
     row("马鞍型号 / 实际尺寸", cell="C8:J13", unit="")
     if route:
         row("总长度", RouteCurve(segments).length)

@@ -1,8 +1,8 @@
 """Native CATIA v3 construction and exact control-net readback.
 
-CATIA's two-point ``Cubic`` HybridShapeSpline is a degree-five natural
-Hermite curve. The mapping below was checked on R2020 using IGES type 126
-control nets, including unequal tensions, straight and spatial examples.
+CATIA's G1/G1 HybridShapeConnect between straight axes is a degree-five
+natural Hermite curve, matching the previous two-point Spline family.
+Both constructors were checked on R2020 using complete IGES 126 control nets.
 """
 from __future__ import annotations
 
@@ -31,11 +31,11 @@ def native_quintic_controls(start, end, start_tangent, end_tangent, tensions):
             [end[i] - d1[i] / 5 for i in range(3)], list(end)]
 
 
-def native_spline_definition(segment):
+def native_connect_definition(segment):
     """Reject arbitrary splines that this CATIA constructor cannot reproduce."""
     poles = segment.get("control_points") or []
     if segment.get("type") != "spline" or int(segment.get("degree", 0)) != 5 or len(poles) != 6:
-        raise ValueError("v3 CATIA export requires the exact native degree-five Spline")
+        raise ValueError("v3 CATIA export requires the exact degree-five Connect Curve geometry")
     if any(len(p) != 3 or any(not math.isfinite(float(x)) for x in p) for p in poles):
         raise ValueError("CATIA Spline control points must be finite 3D coordinates")
     if any(math.dist(segment.get(key, []), point) > 1e-9 for key,point in (("start",poles[0]),("end",poles[-1]))):
@@ -55,40 +55,44 @@ def native_spline_definition(segment):
     return poles[0], poles[-1], ta, tb, tensions
 
 
-def create_native_spline(factory, part, nodes_body, curve_body, segment, name):
-    start, end, ta, tb, tensions = native_spline_definition(segment)
+def validate_native_connect(part, curve, first_curve, second_curve):
+    """Check the actual editable feature and its sleeve references, not its name."""
+    feature_type = curve._oleobj_.GetTypeInfo().GetDocumentation(-1)[0]
+    if feature_type != "HybridShapeConnect":
+        raise RuntimeError("胶管必须是 CATIA 连接曲线 HybridShapeConnect")
+    continuity = [int(curve.FirstContinuity), int(curve.SecondContinuity)]
+    orientations = [int(curve.FirstOrientation), int(curve.SecondOrientation)]
+    if continuity != [1, 1] or orientations != [1, 1] or bool(curve.Trim) or int(curve.ConnectType) != 0:
+        raise RuntimeError("CATIA 连接曲线必须两端相切 G1、沿路线正向且不裁剪铝套")
+    references = [str(curve.FirstCurve.DisplayName), str(curve.SecondCurve.DisplayName)]
+    expected = [str(part.CreateReferenceFromObject(axis).DisplayName) for axis in (first_curve, second_curve)]
+    if references != expected:
+        raise RuntimeError("CATIA 连接曲线必须引用实际的两条铝套轴线")
+    return {"feature_type": feature_type, "continuity": continuity, "orientations": orientations,
+            "sleeve_references": references, "trim": False}
+
+
+def create_native_connect(factory, part, nodes_body, curve_body, segment, name,
+                          first_curve, second_curve):
+    _, _, _, _, tensions = native_connect_definition(segment)
+    references = [part.CreateReferenceFromObject(axis) for axis in (first_curve, second_curve)]
     points = []
-    for i, coords in enumerate((start, end)):
-        point = factory.AddNewPointCoord(*map(float, coords))
+    for i, (reference, ratio) in enumerate(zip(references, (1., 0.))):
+        point = factory.AddNewPointOnCurveFromPercent(reference, ratio, False)
         point.Name = f"{name}_P{i + 1}"
         nodes_body.AppendHybridShape(point)
         part.UpdateObject(point)
         points.append(point)
-    spline = factory.AddNewSpline()
-    spline.SetSplineType(0)
-    spline.SetClosing(0)
-    for point, tangent, tension in zip(points, (ta, tb), tensions):
-        direction = factory.AddNewDirectionByCoord(*map(float, tangent))
-        # None is an actual null COM dispatch. A VARIANT wrapper is rejected
-        # by the generated CATIA method signature on pywin32.
-        spline.AddPointWithConstraintExplicit(part.CreateReferenceFromObject(point),
-                                             direction, float(tension), 1, None, 0.0)
-    plane_data = segment.get("plane")
-    if plane_data:
-        normal = _unit(plane_data["normal"])
-        distance = sum(a*b for a,b in zip(normal, plane_data["origin"]))
-        plane = factory.AddNewPlaneEquation(*normal, distance)
-        plane.Name = f"{name}_support_plane"
-        nodes_body.AppendHybridShape(plane)
-        part.UpdateObject(plane)
-        spline.SetSupport(part.CreateReferenceFromObject(plane))
-    spline.Name = str(name)
-    curve_body.AppendHybridShape(spline)
-    part.UpdateObject(spline)
-    actual_type = spline._oleobj_.GetTypeInfo().GetDocumentation(-1)[0]
-    if actual_type != "HybridShapeSpline" or int(spline.GetNbControlPoint()) != 2:
-        raise RuntimeError("CATIA did not create the required native HybridShapeSpline")
-    return spline
+    curve = factory.AddNewConnect(references[0], part.CreateReferenceFromObject(points[0]),
+                                  1, 1, float(tensions[0]),
+                                  references[1], part.CreateReferenceFromObject(points[1]),
+                                  1, 1, float(tensions[1]), False)
+    curve.ConnectType = 0
+    curve.Name = str(name)
+    curve_body.AppendHybridShape(curve)
+    part.UpdateObject(curve)
+    validate_native_connect(part, curve, first_curve, second_curve)
+    return curve
 
 
 def read_iges_polynomial_curves(path):
@@ -134,7 +138,7 @@ def audit_native_readback(path, named_segments, *, control_tolerance_mm=2e-5):
     used = set()
     reports = []
     for name, segment in named_segments:
-        native_spline_definition(segment)
+        native_connect_definition(segment)
         expected = segment["control_points"]
         matches = []
         for index, curve in enumerate(curves):
@@ -148,13 +152,27 @@ def audit_native_readback(path, named_segments, *, control_tolerance_mm=2e-5):
             if bound <= control_tolerance_mm:
                 matches.append((bound, index, errors))
         if not matches:
-            raise RuntimeError(f"CATIA native Spline exact control-net readback failed: {name}")
+            raise RuntimeError(f"CATIA Connect Curve exact control-net readback failed: {name}")
         bound, index, errors = min(matches)
         used.add(index)
+        observed = curves[index]["control_points"]
+        endpoint_error = max(math.dist(observed[k], expected[k]) for k in (0, -1))
+        tangent_errors = []
+        for a, b in ((0, 1), (-2, -1)):
+            actual = _unit([observed[b][j]-observed[a][j] for j in range(3)])
+            target = _unit([expected[b][j]-expected[a][j] for j in range(3)])
+            cross = [actual[1]*target[2]-actual[2]*target[1], actual[2]*target[0]-actual[0]*target[2],
+                     actual[0]*target[1]-actual[1]*target[0]]
+            tangent_errors.append(math.degrees(math.atan2(math.sqrt(sum(x*x for x in cross)),
+                                                           sum(a*b for a,b in zip(actual,target)))))
+        if endpoint_error > 1e-5 or max(tangent_errors) > 1e-4:
+            raise RuntimeError(f"CATIA Connect Curve endpoint/G1 readback failed: {name}")
         d1 = [[5 * (b[j] - a[j]) for j in range(3)] for a, b in zip(errors, errors[1:])]
         d2 = [[4 * (b[j] - a[j]) for j in range(3)] for a, b in zip(d1, d1[1:])]
-        reports.append({"feature": name, "feature_type": "HybridShapeSpline", "valid": True,
+        # IGES proves the geometry; only the COM feature check proves its type.
+        reports.append({"feature": name, "valid": True,
                         "method": "native_definition_and_IGES126_complete_control_net",
+                        "endpoint_error_mm": endpoint_error, "tangent_error_deg": tangent_errors,
                         "degree": 5, "entity": curves[index]["entity"],
                         "position_error_bound_mm": bound + curves[index]["rounding_bound_mm"],
                         "serialization_rounding_bound_mm": curves[index]["rounding_bound_mm"],

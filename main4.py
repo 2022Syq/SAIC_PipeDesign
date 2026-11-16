@@ -2,7 +2,7 @@
 """
 Create a CATIA CATPart from a main3 engineered pipe route.
 
-Metal uses exact line/arc geometry; v3 hoses use one native CATIA Spline.
+Metal uses exact line/arc geometry; v3 hoses use one native CATIA Connect Curve.
 
 Example:
     & c:\\envs\\occ_env\\python.exe c:/Users/user/Desktop/PY3/main4.py --case1
@@ -229,8 +229,8 @@ def validate_centerline_segments(segments: list[dict], *, route_name: str = "rou
         if segment_type not in {"line", "arc", "spline"}:
             raise ValueError(f"Route {route_name} segment {index + 1} is not a line or true arc.")
         if segment_type == "spline":
-            from catia_v3 import native_spline_definition
-            native_spline_definition(segment)
+            from catia_v3 import native_connect_definition
+            native_connect_definition(segment)
         start, end = segment["start"], segment["end"]
         if any(len(point) != 3 or any(not math.isfinite(float(value)) for value in point)
                for point in (start, end)):
@@ -348,14 +348,14 @@ def validate_catia_route_geometry(route: dict) -> None:
         if str(component.get("kind")) != "hose":
             continue
         if route.get("constraint_version") != "v3":
-            raise ValueError("旧版胶管必须明确转换并重新规划为 v3 原生 Spline 后导出")
+            raise ValueError("旧版胶管必须明确转换并复核为 v3 连接曲线后导出")
     if route.get("constraint_version") == "v3":
         validate_v3_components(route)
 
 
 def validate_v3_components(route: dict) -> None:
     """Recompute new hard requirements rather than trusting saved valid flags."""
-    from catia_v3 import component_dimensions, native_spline_definition
+    from catia_v3 import component_dimensions, native_connect_definition
     from hose_spline import validate_spline, deviation_report
     from pipe_ui.geometry import RouteCurve
     components = route.get("component_segments") or []
@@ -402,13 +402,13 @@ def validate_v3_components(route: dict) -> None:
         if component.get("kind") != "hose":
             continue
         if len(pieces) != 1 or pieces[0].get("type") != "spline":
-            raise ValueError("每段胶管必须由一个原生 Spline 构成")
+            raise ValueError("每段胶管必须使用可精确生成单条 CATIA 连接曲线的样条几何")
         segment = pieces[0]
         entry = entries[hose_index] if entries else {}
         hose_index += 1
         if entry.get("cover_spec") is not None and entry["cover_spec"] != component.get("spec_id"):
             raise ValueError("v3 configured hose spec and final component disagree")
-        native_spline_definition(segment)
+        native_connect_definition(segment)
         report = validate_spline(segment, dimensions["outer_diameter"])
         if not report["valid"]:
             raise ValueError(f"CATIA hose validation failed: {report.get('failure_reason')}")
@@ -545,9 +545,7 @@ def create_segment_curves(factory, part, nodes_body, curve_body, route_name: str
             try_set_name(arc, f"{route_name}_A{idx:03d}")
             curves.append(arc)
         elif seg_type == "spline":
-            from catia_v3 import create_native_spline
-            curves.append(create_native_spline(factory, part, nodes_body, curve_body,
-                                               segment, f"{route_name}_Spline{idx:03d}"))
+            raise ValueError("胶管连接曲线须在两条实际铝套轴线创建后构造")
         else:
             raise ValueError(f"Unsupported segment type: {seg_type}")
 
@@ -705,7 +703,8 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     part = part_doc.Part
 
     from catia_v3 import (audit_native_readback, component_dimensions, curvature_with_control_uncertainty,
-                          create_hollow_rib, measure_hollow_body)
+                          create_hollow_rib, measure_hollow_body, create_native_connect,
+                          validate_native_connect)
     hybrid_bodies = part.HybridBodies
     try_set_part_identity(part_doc, part, route_name)
     nodes_body = hybrid_bodies.Add()
@@ -720,7 +719,7 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     )
     components = route.get("component_segments") or [{"kind": "aluminum", "segments": segments,
                                                        "spec_id": route.get("core_spec"), "outer_radius": radius}]
-    built, named_splines = [], []
+    built, named_connects = [], []
     for component_index, component in enumerate(components, start=1):
         component_segments = component.get("segments") or []
         if not component_segments:
@@ -728,19 +727,30 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
         body_name = f"{route_name}_{safe_name(component.get('kind', 'component'))}_{component_index:02d}"
         component_body = hybrid_bodies.Add()
         component_body.Name = body_name
-        curves, _ = create_segment_curves(factory, part, nodes_body, component_body,
-                                          body_name, component_segments)
-        center_curve = create_join_centerline(factory, part, component_body, curves)
-        center_curve.Name = f"{body_name}_centerline"
-        if component.get("kind") == "hose":
-            named_splines.append((str(center_curve.Name), component_segments[0]))
+        center_curve = None
+        if component.get("kind") != "hose":
+            curves, _ = create_segment_curves(factory, part, nodes_body, component_body,
+                                              body_name, component_segments)
+            center_curve = create_join_centerline(factory, part, component_body, curves)
+            center_curve.Name = f"{body_name}_centerline"
         built.append((component, body_name, center_curve, component_body))
+    # Both real sleeve axes must exist before creating their associative Connect.
+    connect_features = {}
+    for i, (component, body_name, center_curve, component_body) in enumerate(built):
+        if component.get("kind") != "hose":
+            continue
+        center_curve = create_native_connect(factory, part, nodes_body, component_body,
+            component["segments"][0], f"{body_name}_ConnectCurve", built[i-1][2], built[i+1][2])
+        built[i] = (component, body_name, center_curve, component_body)
+        name = str(center_curve.Name)
+        named_connects.append((name, component["segments"][0]))
+        connect_features[name] = validate_native_connect(part, center_curve, built[i-1][2], built[i+1][2])
     part.Update()
 
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     audit = {"status": "in_progress", "constraint_version": route.get("constraint_version", "legacy"),
-             "engineer_acceptance": "pending", "native_splines": [], "hollow_components": [],
+             "engineer_acceptance": "pending", "native_connects": [], "hollow_components": [],
              "sleeve_back_checks": sleeve_back_reports(route)}
     output.with_suffix(".v3_audit.json").write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -749,15 +759,16 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
                                       "service_pack": int(config.ServicePack), "operating_system": str(config.OperatingSystem),
                                       "authorized_products": {name: bool(config.IsProductAuthorized(name))
                                                               for name in ("GSD.prd", "GSO.prd", "PDG.prd", "SPA.prd", "MD2.slt")},
-                                      "required_feature_execution": "native_Spline_and_PartDesign_Rib"}
+                                      "required_feature_execution": "native_Connect_G1_and_PartDesign_Rib"}
     except Exception as exc:
         audit["catia_environment"] = {"status": "unknown", "reason": str(exc)}
-    if named_splines:
+    if named_connects:
         iges_path = output.with_suffix(".centerlines.igs")
         part_doc.ExportData(str(iges_path), "igs")
-        audit["native_splines"] = audit_native_readback(iges_path, named_splines)
+        audit["native_connects"] = audit_native_readback(iges_path, named_connects)
         from hose_spline import make_segment, validate_spline, deviation_report
-        for (name, segment), report in zip(named_splines, audit["native_splines"]):
+        for (name, segment), report in zip(named_connects, audit["native_connects"]):
+            report.update(connect_features[name])
             component = next(item[0] for item in built if str(item[2].Name) == name)
             readback = make_segment(report["readback_control_points"], plane=segment.get("plane"))
             geometry_report = validate_spline(readback, component_dimensions(component, route)["outer_diameter"],
@@ -771,7 +782,7 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
             report.update(geometry=geometry_report, curvature=curvature, final_deviation=fit_report,
                           nominal_is_straight=validate_spline(segment, component_dimensions(component, route)["outer_diameter"])["is_straight"])
             if not geometry_report["valid"] or not curvature["valid"] or not fit_report["valid"]:
-                raise RuntimeError(f"CATIA native Spline readback failed final constraints: {name}")
+                raise RuntimeError(f"CATIA Connect Curve readback failed final constraints: {name}")
     bodies = []
     if not centerline_only:
         for component, body_name, center_curve, component_body in built:
@@ -794,8 +805,10 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
                 selection.VisProperties.SetRealColor(*(int(color[j:j+2],16) for j in (0,2,4)), 1)
                 selection.Clear()
     part.Update()
-    spline_groups = {name: str(next(item[3].Name for item in built if str(item[2].Name) == name))
-                     for name, _ in named_splines}
+    connect_groups = {name: str(next(item[3].Name for item in built if str(item[2].Name) == name))
+                      for name, _ in named_connects}
+    connect_axes = {str(curve.Name): [(str(built[j][3].Name), str(built[j][2].Name)) for j in (i-1, i+1)]
+                    for i, (component, _, curve, _) in enumerate(built) if component.get("kind") == "hose"}
     saved = save_part_document(catia, part_doc, output)
     # Reopen only our generated document; never close or save unrelated models.
     part_doc.Close()
@@ -805,12 +818,13 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
         body = reopened.Part.Bodies.Item(body_name)
         curve = reopened.Part.HybridBodies.Item(group_name).HybridShapes.Item(curve_name)
         measure_hollow_body(reopened, reopened.Part, body, curve, dimensions)
-    for name, _ in named_splines:
-        group_name = spline_groups[name]
-        curve = reopened.Part.HybridBodies.Item(group_name).HybridShapes.Item(name)
-        if curve._oleobj_.GetTypeInfo().GetDocumentation(-1)[0] != "HybridShapeSpline":
-            raise RuntimeError("Saved CATPart lost its native hose Spline feature")
-    if named_splines:
+    for name, axis_names in connect_axes.items():
+        curve = reopened.Part.HybridBodies.Item(connect_groups[name]).HybridShapes.Item(name)
+        axes = [reopened.Part.HybridBodies.Item(group).HybridShapes.Item(axis) for group, axis in axis_names]
+        checked = validate_native_connect(reopened.Part, curve, *axes)
+        report = next(r for r in audit["native_connects"] if r["feature"] == name)
+        report["saved_reopened_feature"] = checked
+    if named_connects:
         selection = reopened.Selection
         selection.Clear()
         for body_name, _, _, _ in bodies:
@@ -818,20 +832,20 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
         if bodies:
             selection.VisProperties.SetShow(1)
         selection.Clear()
-        for group_name in spline_groups.values():
+        for group_name in connect_groups.values():
             selection.Add(reopened.Part.HybridBodies.Item(group_name))
-        for name, _ in named_splines:
-            selection.Add(reopened.Part.HybridBodies.Item(spline_groups[name]).HybridShapes.Item(name))
+        for name, _ in named_connects:
+            selection.Add(reopened.Part.HybridBodies.Item(connect_groups[name]).HybridShapes.Item(name))
         selection.VisProperties.SetShow(0)
         selection.Clear()
         reopened_iges = saved.with_suffix(".reopened_centerlines.igs")
         reopened.ExportData(str(reopened_iges), "igs")
-        reopened_reports = audit_native_readback(reopened_iges, named_splines)
-        for original, check in zip(audit["native_splines"], reopened_reports):
+        reopened_reports = audit_native_readback(reopened_iges, named_connects)
+        for original, check in zip(audit["native_connects"], reopened_reports):
             if original["readback_control_points"] != check["readback_control_points"]:
-                raise RuntimeError("Native Spline control net changed during CATPart save/reopen")
+                raise RuntimeError("Connect Curve control net changed during CATPart save/reopen")
             original["saved_reopened_control_net_identical"] = True
-        for group_name in spline_groups.values():
+        for group_name in connect_groups.values():
             selection.Add(reopened.Part.HybridBodies.Item(group_name))
         selection.VisProperties.SetShow(1)
         selection.Clear()
