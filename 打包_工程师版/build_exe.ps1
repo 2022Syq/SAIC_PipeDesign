@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布_v3_连接曲线"
+    [string]$PublishFolder = "发布_v3.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +27,11 @@ if (-not (Test-Path -LiteralPath $Python)) {
     throw "找不到 OCC Python：$Python。请用 -Python 指定实际解释器。"
 }
 
-& $Python -c "import OCC, numpy, shapely, matplotlib, win32com, pycatia, openpyxl; print('依赖检查通过')"
+$pythonRoot = Split-Path -Parent (Resolve-Path -LiteralPath $Python).Path
+$previousPath = $env:PATH
+$env:PATH = "$pythonRoot\Library\bin;$pythonRoot;$pythonRoot\Scripts;$previousPath"
+try {
+& $Python -c "import OCC, numpy as np, shapely, matplotlib, win32com, pycatia, openpyxl; assert np.array_equal(np.eye(4) @ np.eye(4), np.eye(4)); print('依赖及 NumPy 矩阵计算检查通过')"
 if ($LASTEXITCODE -ne 0) { throw "OCC Python 的项目依赖检查失败。" }
 
 & $Python -m pip install "pyinstaller>=6.16,<7"
@@ -62,6 +66,17 @@ foreach ($dir in $dataDirs) {
 }
 Copy-Item -LiteralPath (Join-Path $projectRoot "pipe_ui\static") -Destination (Join-Path $publishApp "pipe_ui") -Recurse -Force
 
+# v3.1 ships the finalized small case as one complete, unchanged directory.
+# SkipCadData only skips the older base dataset; it does not omit this case.
+if ($PublishFolder -eq "发布_v3.1") {
+    $caseSource = Join-Path $projectRoot "model\v3.1_九球案例"
+    if (Test-Path -LiteralPath $caseSource -PathType Container) {
+        $caseModelRoot = Join-Path $publishApp "model"
+        New-Item -ItemType Directory -Path $caseModelRoot -Force | Out-Null
+        Copy-Item -LiteralPath $caseSource -Destination $caseModelRoot -Recurse -Force
+    }
+}
+
 if (-not $SkipCadData) {
     $baseSource = Join-Path $projectRoot "base"
     if (Test-Path -LiteralPath $baseSource) {
@@ -91,13 +106,13 @@ $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
 }
-foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md", "v3_使用说明.md")) {
+foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md", "v3_使用说明.md", "v3.1_使用说明.md")) {
     $versionGuide = Join-Path $packageRoot $guideName
     if (Test-Path -LiteralPath $versionGuide) {
         Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force
     }
 }
-foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md")) {
+foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md")) {
     Copy-Item -LiteralPath (Join-Path $projectRoot ("doc\" + $recordName)) -Destination $publishApp -Force
 }
 
@@ -108,3 +123,6 @@ if (Test-Path -LiteralPath $buildRoot) {
 }
 
 Write-Host "发布完成：$publishApp"
+} finally {
+    $env:PATH = $previousPath
+}

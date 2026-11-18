@@ -230,6 +230,58 @@ def test_client_cannot_replace_measured_catalogue_or_clear_stale_markers(workben
     assert saved["pipes"][0]["enabled"] is False
 
 
+def test_two_point_direction_uses_server_catalogue_and_ignores_client_vector(workbench):
+    configure(workbench)
+    local = copy.deepcopy(workbench.endpoint_draft)
+    row = local["pipes"][0]
+    row["start_direction"] = {"mode": "two_points", "endpoint_id": row["start_id"],
+                              "point_id": row["goal_id"], "reversed": False, "vector": [0, 1, 0]}
+    for candidate in local["candidates"]:
+        if candidate["id"] == row["goal_id"]:
+            candidate["point"] = [0, 0, 999]
+    workbench.do_update_draft({"draft": local})
+    assert workbench.endpoint_draft["pipes"][0]["start_direction"]["vector"] == [1, 0, 0]
+
+
+def test_two_point_candidate_bindings_and_reversal_round_trip(workbench, tmp_path):
+    configure(workbench)
+    local = copy.deepcopy(workbench.endpoint_draft)
+    row = local["pipes"][0]
+    row["start_direction"] = {"mode": "two_points", "endpoint_id": row["start_id"],
+                              "point_id": row["goal_id"], "reversed": True}
+    row["goal_direction"] = {"mode": "two_points", "endpoint_id": row["goal_id"],
+                             "point_id": row["start_id"], "reversed": False}
+    saved = workbench.do_save_draft({"draft": local, "directory": str(tmp_path / "两点方向草稿")})
+    workbench.do_open_project({"path": saved["path"]})
+    restored = workbench.endpoint_draft["pipes"][0]
+    assert restored["start_direction"]["endpoint_id"] == row["start_id"]
+    assert restored["start_direction"]["point_id"] == row["goal_id"]
+    assert restored["start_direction"]["reversed"] is True
+    assert restored["start_direction"]["vector"] == [-1, 0, 0]
+    assert restored["goal_direction"]["point_id"] == row["start_id"]
+    assert restored["goal_direction"]["vector"] == [1, 0, 0]
+
+
+def test_switching_reference_file_keeps_old_bindings_stale_and_blocks_plan(workbench, monkeypatch):
+    configure(workbench)
+    workbench.endpoint_draft["source"] = {"path": "old.CATPart", "label": "旧来源"}
+    for candidate in workbench.endpoint_draft["candidates"]:
+        candidate["legacy"] = False
+    old_start = workbench.endpoint_draft["pipes"][0]["start_id"]
+    incoming = [{**candidate, "id": "new:" + candidate["id"], "document": "new.CATPart"}
+                for candidate in workbench.endpoint_draft["candidates"]]
+    monkeypatch.setattr("pipe_ui.catia_references.read_references", lambda *args: {
+        "source": {"path": "new.CATPart", "label": "新来源"}, "candidates": incoming})
+    result = workbench.do_reference_import({"path": "new.CATPart", "scope_ids": ["new-scope"]})
+    draft = workbench.endpoint_draft
+    assert draft["pipes"][0]["start_id"] == old_start
+    assert next(candidate for candidate in draft["candidates"] if candidate["id"] == old_start)["stale"] is True
+    assert draft["binding_refresh"]["stale"] == 2
+    assert "失效绑定需重新选择，不能用于规划" in result["message"]
+    with pytest.raises(ValueError, match="起点来源已失效"):
+        workbench.do_plan({})
+
+
 @pytest.mark.parametrize("selection", [subset for count in range(1, 5)
                                     for subset in combinations(range(4), count)])
 def test_plan_worker_receives_exact_enabled_subset_and_saves_disabled_drafts(workbench, monkeypatch, selection):
@@ -315,3 +367,201 @@ def test_worker_route_ids_must_exactly_match_selected_pipes(workbench, monkeypat
     assert workbench.stage == "configure"
     assert workbench.config is original_config
     assert workbench.endpoint_draft == original_draft
+
+
+def test_hanger_selection_round_trips_and_uses_server_candidate_coordinates(workbench, tmp_path):
+    configure(workbench)
+    workbench.endpoint_draft["candidates"].extend([
+        {"id": "g1", "name": "挂点1", "kind": "point", "point": [200, 10, 0]},
+        {"id": "g2", "name": "挂点2", "kind": "point", "point": [400, 20, 0]}])
+    local = copy.deepcopy(workbench.endpoint_draft)
+    local["pipes"][0].update(hanger_state="selected", hanger_ids=["g2", "g1"])
+    local["candidates"][-1]["point"] = [999, 999, 999]
+    local["pipes"][0]["config"]["required_hangers"] = [{"name": "forged", "point": [999, 0, 0]}]
+    saved = workbench.do_save_draft({"draft": local, "directory": str(tmp_path / "挂点草稿")})
+    workbench.do_open_project({"path": saved["path"]})
+    row = workbench.endpoint_draft["pipes"][0]
+    assert row["hanger_state"] == "selected" and row["hanger_ids"] == ["g2", "g1"]
+    assert [g["point"] for g in row["config"]["required_hangers"]] == [[400, 20, 0], [200, 10, 0]]
+
+
+def test_unset_hangers_stop_plan_before_worker_launch(workbench, monkeypatch):
+    configure(workbench)
+    local = copy.deepcopy(workbench.endpoint_draft)
+    local["pipes"][0]["hanger_state"] = "unset"
+    monkeypatch.setattr(app_module.subprocess, "Popen", lambda *a, **kw: pytest.fail("must reject before planner launch"))
+    with pytest.raises(ValueError, match="明确确认本管无挂点"):
+        workbench.do_plan({"draft": local})
+    assert workbench.stage == "configure"
+
+
+def test_browser_cannot_inject_legacy_hangers_by_omitting_binding_fields(workbench):
+    configure(workbench)
+    local = copy.deepcopy(workbench.endpoint_draft)
+    row = local["pipes"][0]
+    del row["hanger_state"], row["hanger_ids"]
+    row["config"]["required_hangers"] = [{"name": "forged", "point": [999, 0, 0]}]
+    result = workbench._input_draft({"draft": local})
+    assert result["pipes"][0]["hanger_state"] == "none"
+    assert result["pipes"][0]["config"]["required_hangers"] == []
+
+
+def test_empty_start_does_not_load_history_environment_or_points(tmp_path, monkeypatch):
+    output = tmp_path / "ui"
+    old_models = tmp_path / "old_models"
+    old_models.mkdir()
+    (old_models / "old.igs").write_text("old environment", encoding="ascii")
+    write_json(output / "environment_parts.json", {"model_dir": str(old_models),
+               "part_rules": {"old.igs": {"role": "ignore"}}, "selected_part": "old.igs"})
+    monkeypatch.setattr(app_module, "OUTPUT", output)
+    monkeypatch.setattr(app_module, "ModelStore", ModelStub)
+    monkeypatch.setattr(app_module.settings, "BASE_STEP_DIR", old_models)
+    app = Workbench()
+    try:
+        assert app.config is None and app.endpoint_draft["pipes"] == []
+        assert app.model_dir != old_models and list(app.model_dir.iterdir()) == []
+        assert app.part_rules == {} and app.selected_part is None
+        assert "空工程" in app.point_source
+    finally:
+        app.executor.shutdown(wait=False, cancel_futures=True)
+
+
+def test_explicit_config_keeps_legacy_input_compatibility(tmp_path, monkeypatch):
+    output, models = tmp_path / "ui", tmp_path / "models"
+    models.mkdir()
+    config_path = tmp_path / "chosen.json"
+    write_json(config_path, config_payload(config_for()))
+    monkeypatch.setattr(app_module, "OUTPUT", output)
+    monkeypatch.setattr(app_module, "ModelStore", ModelStub)
+    app = Workbench(config_path=config_path, model_dir=models)
+    try:
+        assert len(app.config.pipes) == 1 and app.model_dir == models
+        assert app.endpoint_draft["pipes"][0]["hanger_state"] == "none"
+        assert "chosen.json" in app.point_source
+    finally:
+        app.executor.shutdown(wait=False, cancel_futures=True)
+
+
+@pytest.mark.parametrize("options,expected", [([], (None, None, None)),
+    (["--config", "chosen.json", "--points", "chosen_points.json", "--model-dir", "chosen_models"],
+     (Path("chosen.json"), Path("chosen_points.json"), Path("chosen_models")))])
+def test_main_uses_only_explicit_input_arguments(monkeypatch, options, expected):
+    captured = []
+    app = SimpleNamespace(models=SimpleNamespace(close=lambda: None), planning_process=None,
+                          executor=SimpleNamespace(shutdown=lambda **kwargs: None))
+    def create(*args):
+        captured.append(args)
+        return app
+    server = SimpleNamespace(serve_forever=lambda: None, server_close=lambda: None)
+    monkeypatch.setattr(app_module, "Workbench", create)
+    monkeypatch.setattr(app_module, "ThreadingHTTPServer", lambda *args: server)
+    monkeypatch.setattr(app_module.sys, "argv", ["pipe_ui.app", "--no-browser", *options])
+    app_module.main()
+    assert captured == [expected]
+
+
+CASE_DOMAIN = {"bounds_mm": [[-1000, -1000, -1000], [1000, 1000, 1000]], "ground_enabled": False}
+
+
+@pytest.mark.parametrize("active_domain", [CASE_DOMAIN, None])
+def test_named_point_import_uses_selected_environment_domain(workbench, monkeypatch, active_domain):
+    from dataclasses import replace
+    configure(workbench)
+    # The last config can belong to the previous environment; the current
+    # input draft was updated when the selected environment changed.
+    workbench.config = replace(workbench.config, metadata={"planning_domain": CASE_DOMAIN})
+    if active_domain is not None:
+        workbench.endpoint_draft["metadata"]["planning_domain"] = copy.deepcopy(active_domain)
+    measured = {"pipes": [{"pipe_id": "P1", "start": [0, 0, 0], "goal": [600, 0, 0],
+                           "start_dir": [20, 0, 0], "goal_dir": [620, 0, 0]}], "guardians": []}
+    monkeypatch.setattr(app_module, "measure_sources", lambda sources: measured)
+    workbench.do_import_catia({"sources": [{"document": "points.CATPart"}]})
+    assert workbench.config.metadata.get("planning_domain") == active_domain
+    assert workbench.endpoint_draft["metadata"].get("planning_domain") == active_domain
+
+
+@pytest.mark.parametrize("active_domain", [CASE_DOMAIN, None])
+def test_plain_point_config_keeps_selected_environment_domain(workbench, tmp_path, active_domain):
+    configure(workbench)
+    if active_domain is not None:
+        workbench.endpoint_draft["metadata"]["planning_domain"] = copy.deepcopy(active_domain)
+    path = tmp_path / "old_points.json"
+    write_json(path, {**config_payload(config_for()), "planning_domain": CASE_DOMAIN})
+    selected_model_dir = workbench.model_dir
+    workbench.do_open_project({"path": str(path)})
+    assert workbench.model_dir == selected_model_dir
+    assert workbench.config.metadata.get("planning_domain") == active_domain
+    assert workbench.endpoint_draft["metadata"].get("planning_domain") == active_domain
+
+
+def test_case_domain_draft_and_complete_project_restore_saved_environment(workbench, tmp_path, monkeypatch):
+    configure(workbench)
+    workbench.endpoint_draft["metadata"]["planning_domain"] = copy.deepcopy(CASE_DOMAIN)
+    draft = workbench.do_save_draft({"directory": str(tmp_path / "case-draft")})
+    workbench.endpoint_draft["metadata"].pop("planning_domain")
+    workbench.do_open_project({"path": draft["path"]})
+    assert workbench.endpoint_draft["metadata"]["planning_domain"] == CASE_DOMAIN
+    captured = worker_boundary(monkeypatch, workbench)
+    workbench.do_plan({})
+    assert captured["config"]["planning_domain"] == CASE_DOMAIN
+    saved_path = workbench.result_project
+    workbench.endpoint_draft["metadata"].pop("planning_domain")
+    workbench.do_open_project({"path": saved_path})
+    assert workbench.config.metadata["planning_domain"] == CASE_DOMAIN
+    assert workbench.endpoint_draft["metadata"]["planning_domain"] == CASE_DOMAIN
+
+
+@pytest.mark.parametrize("cached_domain,expect_reuse", [(CASE_DOMAIN, True), (None, False)])
+def test_plan_cache_reuse_requires_same_case_domain(workbench, tmp_path, monkeypatch, cached_domain, expect_reuse):
+    from multi_pipeline import planning_space_cache_key
+    from pipe_ui.engineering import with_specs
+    configure(workbench)
+    workbench.endpoint_draft["metadata"]["planning_domain"] = copy.deepcopy(CASE_DOMAIN)
+    effective = with_specs(workbench.config, {"P1": "metal_9"})
+    previous_space = tmp_path / "old-space" / "planning_space.json"
+    write_json(previous_space, {})
+    write_json(previous_space.with_name("planning_space.cache.json"), {"cache_key": planning_space_cache_key(
+        workbench.model_dir, effective.pipes, component_rules=workbench._environment_rules(), planning_domain=cached_domain)})
+    workbench.space_path = str(previous_space)
+    captured = worker_boundary(monkeypatch, workbench)
+    workbench.do_plan({})
+    assert ("--reuse-space-json" in captured["command"]) is expect_reuse
+
+
+def test_environment_adoption_installs_profile_and_next_environment_clears_domain(workbench, tmp_path):
+    from pipe_ui.environment import parts_in
+    configure(workbench)
+    source = tmp_path / "case" / "nine.CATProduct"
+    write_json(source.parent / "workbench_case.json", {"model": source.name, "planning_domain": CASE_DOMAIN})
+    imported = tmp_path / "case-import"
+    imported.mkdir()
+    (imported / "fixture.igs").write_text("case fixture", encoding="ascii")
+    part = {"id": "fixture", "name": "fixture.igs", "label": "fixture", "source": str(source)}
+    workbench._adopt_environment(imported, [part], {}, part["name"])
+    assert workbench.endpoint_draft["metadata"]["planning_domain"] == CASE_DOMAIN
+    assert parts_in(imported)[0]["planning_domain"] == CASE_DOMAIN
+    local = copy.deepcopy(workbench.endpoint_draft)
+    local["metadata"].pop("planning_domain")
+    assert workbench._input_draft({"draft": local})["metadata"]["planning_domain"] == CASE_DOMAIN
+    regular = tmp_path / "regular-import"
+    regular.mkdir()
+    (regular / "fixture.igs").write_text("regular fixture", encoding="ascii")
+    workbench._adopt_environment(regular, [{"id": "fixture", "name": "fixture.igs", "label": "fixture"}], {}, "fixture.igs")
+    assert "planning_domain" not in workbench.endpoint_draft["metadata"]
+    local["metadata"]["planning_domain"] = CASE_DOMAIN
+    assert "planning_domain" not in workbench._input_draft({"draft": local})["metadata"]
+
+
+def test_cli_config_keeps_explicit_domain(tmp_path, monkeypatch):
+    output, models = tmp_path / "ui", tmp_path / "models"
+    models.mkdir()
+    path = tmp_path / "case-config.json"
+    write_json(path, {**config_payload(config_for()), "planning_domain": CASE_DOMAIN})
+    monkeypatch.setattr(app_module, "OUTPUT", output)
+    monkeypatch.setattr(app_module, "ModelStore", ModelStub)
+    app = Workbench(config_path=path, model_dir=models)
+    try:
+        assert app.config.metadata["planning_domain"] == CASE_DOMAIN
+        assert app.endpoint_draft["metadata"]["planning_domain"] == CASE_DOMAIN
+    finally:
+        app.executor.shutdown(wait=False, cancel_futures=True)

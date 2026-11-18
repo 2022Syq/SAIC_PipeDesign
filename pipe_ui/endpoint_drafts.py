@@ -11,10 +11,11 @@ import math
 from collections.abc import Mapping
 
 from pipe_config import RunConfig, spec_outer_radius
+from .hanger_drafts import normalize_hangers, require_clamp_hangers, require_hangers
 
 
 _ENDS = (("start", "起点"), ("goal", "终点"))
-_MODES = {"axis", "vector", "line", "legacy"}
+_MODES = {"axis", "vector", "line", "legacy", "two_points"}
 
 
 def _array(value, label):
@@ -60,6 +61,28 @@ def _dot(a, b):
     return sum(x * y for x, y in zip(a, b))
 
 
+def _two_point_direction(direction, identity, candidates, end, label):
+    """Derive travel direction from the measured endpoint/helper identities."""
+    endpoint_id = _text(direction.get("endpoint_id"), f"{label}方向端点")
+    point_id = _text(direction.get("point_id"), f"{label}方向辅助点")
+    if endpoint_id != identity:
+        raise ValueError(f"{label}方向端点与当前端点不一致，请重新选择方向")
+    endpoint, helper = candidates.get(endpoint_id), candidates.get(point_id)
+    if endpoint is None or helper is None or endpoint["kind"] != "point" or helper["kind"] != "point":
+        raise ValueError(f"{label}两点方向引用无效，请重新选择点")
+    reversed_direction = direction.setdefault("reversed", False)
+    if not isinstance(reversed_direction, bool):
+        raise ValueError(f"{label}方向反向状态格式无效")
+    delta = [b - a for a, b in zip(endpoint["point"], helper["point"])]
+    if math.hypot(*delta) <= 1e-9:
+        raise ValueError(f"{label}端点与方向辅助点坐标重合，请选择不同位置")
+    # The goal helper lies before the endpoint: the planner receives its
+    # entering travel direction, not the endpoint-to-helper geometry vector.
+    sign = (-1. if end == "goal" else 1.) * (-1. if reversed_direction else 1.)
+    direction.update(endpoint_id=endpoint_id, point_id=point_id,
+                     vector=[sign * v for v in _unit(delta, f"{label}方向")])
+
+
 def from_config(config: RunConfig | None) -> dict:
     """Keep old configurations editable without requiring a CATIA rescan."""
     draft = {"source": None, "candidates": [], "pipes": [],
@@ -82,6 +105,7 @@ def from_config(config: RunConfig | None) -> dict:
             row[f"{end}_id"] = identity
             row[f"{end}_direction"] = {"mode": "legacy", "vector": _unit(
                 [b - a for a, b in zip(point, reference)], f"{pipe.pipe_id} {label}方向")}
+        normalize_hangers(row, {item["id"]: item for item in draft["candidates"]}, draft["candidates"])
         draft["pipes"].append(row)
     return draft
 
@@ -131,6 +155,7 @@ def validate_draft(value) -> dict:
         if not isinstance(row["enabled"], bool):
             raise ValueError(f"{pipe_id} 参与规划状态格式无效")
         row["config"] = dict(_object(row.get("config", {}), f"{pipe_id} 工程参数"))
+        normalize_hangers(row, candidates, draft["candidates"])
         for end, label in _ENDS:
             identity = row.setdefault(f"{end}_id", None)
             if identity is not None:
@@ -148,6 +173,9 @@ def validate_draft(value) -> dict:
             _object(direction, f"{pipe_id} {label}方向")
             if direction.get("mode") not in _MODES:
                 raise ValueError(f"{pipe_id} {label}方向方式无效")
+            if direction["mode"] == "two_points":
+                _two_point_direction(direction, identity, candidates, end, f"{pipe_id} {label}")
+                continue
             direction["vector"] = _unit(direction.get("vector"), f"{pipe_id} {label}方向")
             if direction["mode"] == "line":
                 line_id = _text(direction.get("line_id"), f"{pipe_id} {label}方向线")
@@ -197,14 +225,18 @@ def build_config(value) -> RunConfig:
                 raise ValueError(f"{pipe_id}：请设置{label}{'离开' if end == 'start' else '进入'}方向")
             if direction["mode"] == "line" and candidates[direction["line_id"]].get("stale"):
                 raise ValueError(f"{pipe_id}：{label}方向线已失效，请重新选择")
+            if direction["mode"] == "two_points" and candidates[direction["point_id"]].get("stale"):
+                raise ValueError(f"{pipe_id}：{label}方向辅助点已失效，请重新选择")
             pipe[end] = candidate["point"]
             pipe[f"{end}_dir"] = _auxiliary_point(base, end, candidate["point"], direction["vector"])
         if math.dist(pipe["start"], pipe["goal"]) <= 1e-9:
             raise ValueError(f"{pipe_id}：起点与终点坐标重合，请选择不同位置")
+        require_hangers(row, candidates)
         pipes.append(pipe)
     enabled_ids = {row["pipe_id"] for row in enabled}
     clamps = [copy.deepcopy(c) for c in draft["double_clamps"]
               if c.get("pipe_a") in enabled_ids and c.get("pipe_b") in enabled_ids]
+    require_clamp_hangers(pipes, clamps)
     return RunConfig.from_dict({**draft["metadata"], "pipes": pipes, "double_clamps": clamps})
 
 
@@ -222,11 +254,14 @@ def merge_candidates(value, result) -> dict:
     fresh = {item["id"]: item for item in incoming["candidates"]}
     used = set()
     for row in draft["pipes"]:
+        used.update(row["hanger_ids"])
         for end, _label in _ENDS:
             identity = row[f"{end}_id"]
             if identity:
                 used.add(identity)
             direction = row[f"{end}_direction"]
+            if direction and direction["mode"] == "two_points":
+                used.update((direction["endpoint_id"], direction["point_id"]))
             if direction and direction["mode"] == "line":
                 line_id = direction["line_id"]
                 used.add(line_id)
@@ -247,6 +282,14 @@ def merge_candidates(value, result) -> dict:
             fresh[identity] = retained
     draft["source"] = incoming["source"]
     draft["candidates"] = list(fresh.values())
+    draft["binding_refresh"] = {
+        "retained": sum(identity in used and not item.get("stale") and not item.get("legacy")
+                        for identity, item in fresh.items()),
+        "legacy_retained": sum(identity in used and bool(item.get("legacy"))
+                               for identity, item in fresh.items()),
+        "stale": sum(identity in used and bool(item.get("stale")) for identity, item in fresh.items()),
+        "removed_unused": sum(identity not in fresh for identity in previous),
+    }
     if "scope_ids" in result:
         draft["scope_ids"] = copy.deepcopy(result["scope_ids"])
     return validate_draft(draft)

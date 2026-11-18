@@ -109,6 +109,8 @@ function renderControls(){
   $("projectState").textContent=planning?"规划中":editing?"已有结果":state.environment_dirty?"环境待规划":specsChanged()?"规格待规划":modelReady&&state.pipes.length?"输入就绪":"待完善输入";
   $("pointSource").textContent=state.point_source||"未记录来源";
   $("pointSource").title=$("pointSource").textContent;
+  const domain=state.planning_domain,domainLabel=$("planningDomain");
+  if(domainLabel){domainLabel.hidden=!domain;domainLabel.textContent=domain?`案例搜索范围：(${domain.bounds_mm[0].join(", ")}) ～ (${domain.bounds_mm[1].join(", ")}) mm · 无地面`:"";}
   $("resultState").hidden=!state.has_result;
   $("resultState").textContent=editing?(legacy?"旧规则工程 · 只读查看 · 尚未完成 v3 复核":"正在查看已完成结果 · 已保存"):specsChanged()?"规格已修改，尚未重新规划。第 3 步仍为上次结果。":"已保留上次结果，可点击第 3 步返回。";
   $("resultState").classList.toggle("changed",specsChanged());
@@ -168,13 +170,13 @@ function productDescendantRefs(node){
 function hasSelectedProductAncestor(ref){let parent=productParents.get(ref);while(parent){if(productSelection.has(parent))return true;parent=productParents.get(parent);}return false;}
 function syncProductChecks(){
   document.querySelectorAll("#productTree input[data-product-ref]").forEach(input=>{
-    const ref=input.dataset.productRef;input.checked=productSelection.has(ref);input.disabled=hasSelectedProductAncestor(ref);
+    const ref=input.dataset.productRef;input.checked=productSelection.has(ref);input.disabled=productNodeMap.get(ref)?.selectable===false||hasSelectedProductAncestor(ref);
   });
 }
 function setProductSelection(ref,checked){
-  const node=productNodeMap.get(ref);if(!node)return;
+  const node=productNodeMap.get(ref);if(!node||node.selectable===false)return;
   if(checked){
-    let parent=productParents.get(ref);while(parent){productSelection.delete(parent);parent=productParents.get(parent);}
+    if(hasSelectedProductAncestor(ref)){syncProductChecks();return;}
     for(const childRef of productDescendantRefs(node))productSelection.delete(childRef);
     productSelection.add(ref);
   }else productSelection.delete(ref);
@@ -191,7 +193,7 @@ function productTreeRow(node,depth){
   check.onchange=()=>setProductSelection(ref,check.checked);
   const label=element("label",undefined,"product-tree-label");label.append(element("span",node.label||ref));
   label.onclick=event=>{if(event.target===label&&!check.disabled){check.checked=!check.checked;setProductSelection(ref,check.checked);}};
-  const meta=[];if(node.kind)meta.push(node.kind);if(Number.isFinite(node.part_count))meta.push(`${node.part_count} 个 Part`);if(Number.isFinite(node.geometry_count))meta.push(`${node.geometry_count} 个几何容器`);
+  const meta=[];if(node.kind)meta.push(node.kind==="Part"?"CATPart":node.kind);if(node.kind!=="Part"&&Number.isFinite(node.part_count))meta.push(`${node.part_count} 个 Part`);
   if(meta.length)label.append(element("small",meta.join(" · "),"product-tree-meta"));
   row.append(toggle,check,label);wrapper.append(row);
   for(const child of children)childBox.append(productTreeRow(child,depth+1));
@@ -199,10 +201,10 @@ function productTreeRow(node,depth){
 }
 function openProductDialog(result){
   const nodes=Array.isArray(result?.product_tree)?result.product_tree:Array.isArray(result?.products)?result.products:[];
-  if(!nodes.length){setStatus("CATIA 没有返回可选择的 Product 装配件","error");return;}
+  if(!nodes.length){setStatus("CATIA 没有返回可选择的装配或部件","error");return;}
   productTreeNodes=nodes;productSelection=new Set();productParents=new Map();productNodeMap=new Map();indexProductTree(nodes);
   $("productTree").replaceChildren(...nodes.map(node=>productTreeRow(node,0)));$("productDialogTitle").textContent="选择环境装配件";
-  $("productDialogHint").textContent=result.message||"树中只列 Product 装配件；Part 只计入数量，不逐件列出。选中上级装配件后，其子项不再重复导出。";
+  $("productDialogHint").textContent=result.message||"可整选 Product，或选择子 Product / CATPart；选中父节点后子项不重复导出。";
   $("productDialog").showModal();
 }
 function partMode(part){return part.role==="ignore"?"ignore":part.role==="obstacle"&&part.boundary==="hard"?"hard":"readonly";}
@@ -223,7 +225,7 @@ function renderPartControls(){
   $("partSelect").disabled=busy||!!pending||!(state.environment_parts||[]).length;
   $("partActions").hidden=editing;
   $("addPart").disabled=busy||!!pending;
-  $("updatePart").disabled=busy||!!pending||!part||part.status!=="ready";
+  $("updatePart").disabled=busy||!!pending||!part||!["ready","error"].includes(part.status);
   $("partRuleMode").disabled=locked;
   $("partRuleClearance").disabled=locked||mode!=="hard";
   $("partRuleSolid").disabled=locked||mode!=="hard";
@@ -499,7 +501,7 @@ $("resultStep").onclick=()=>{
   else resetPanelScroll();
 };
 $("chooseModel").onclick=async()=>{const result=await job("choose_model",{},"请选择环境模型…");if(result?.selection_required)openProductDialog(result);};
-$("productConfirm").onclick=()=>{const refs=[...productSelection];if(!refs.length){setStatus("请至少选择一个 Product 装配件","error");return;}$("productDialog").close();job("choose_model_selection",{refs},"正在导出所选 Product 装配件…");};
+$("productConfirm").onclick=()=>{const refs=[...productSelection];if(!refs.length){setStatus("请至少选择一个 Product 装配或 CATPart 部件","error");return;}$("productDialog").close();job("choose_model_selection",{refs},"正在导出所选环境装配或部件…");};
 $("productCancel").onclick=()=>$("productDialog").close();
 $("addPart").onclick=()=>job("add_part",{},"请选择要添加的环境零件…");
 $("updatePart").onclick=()=>{const part=currentPart();if(!part){setStatus("请先选择要更新的环境零件","error");return;}job("update_part",{name:part.name},"请选择替换当前零件的模型…");};

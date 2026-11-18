@@ -49,15 +49,49 @@ def curved_hose_pipe(model=None):
 
 
 class PipeUiTests(unittest.TestCase):
-    def test_catpart_model_requires_original_product_for_assembly_selection(self):
+    def test_catpart_model_imports_as_one_whole_environment_object(self):
         from pipe_ui.app import Workbench
         app = Workbench.__new__(Workbench)
         app.stage = "configure"
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "front.CATPart"
             source.touch()
-            with self.assertRaisesRegex(ValueError, "不能按装配体选择"):
-                app.do_choose_model({"path": str(source)})
+            parts = [{"name": "front.igs", "id": "part", "label": "front"}]
+            with patch("pipe_ui.app.OUTPUT", Path(directory) / "output"), \
+                    patch("pipe_ui.catia_environment.export_flat_catpart", return_value={"parts": parts}) as export, \
+                    patch.object(app, "_adopt_environment") as adopt:
+                result = app.do_choose_model({"path": str(source)})
+            self.assertTrue(result["reset_models"])
+            self.assertNotIn("selection_required", result)
+            self.assertIn("整体", result["message"])
+            self.assertIsNone(app.pending_environment_source)
+            self.assertEqual(export.call_args.args[0], source.resolve())
+            self.assertEqual(adopt.call_args.args[1], parts)
+
+    def test_flat_iges_import_keeps_one_file_without_component_discovery(self):
+        from pipe_ui.app import Workbench
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "flat.igs"
+            source.write_bytes(b"whole neutral geometry")
+            output = Path(directory) / "out"
+            output.mkdir()
+            parts = Workbench._import_environment_source(source, output)
+            self.assertEqual(len(parts), 1)
+            self.assertEqual(parts[0]["name"], "flat.igs")
+            self.assertEqual((output / "flat.igs").read_bytes(), source.read_bytes())
+
+    def test_catpart_update_keeps_only_explicit_legacy_body_compatibility(self):
+        from pipe_ui.app import Workbench
+        source = Path("replacement.CATPart").resolve()
+        parts = [{"name": "part.igs"}]
+        with patch("pipe_ui.catia_environment.export_flat_catpart", return_value={"parts": parts}) as whole, \
+                patch("pipe_ui.catia_environment.export_environment_parts", return_value={"parts": parts}) as legacy:
+            refs = [f"{source}::Body/ExistingBody"]
+            self.assertEqual(Workbench._import_environment_source(source, "out", selected_refs=refs), parts)
+            legacy.assert_called_once_with(source, Path("out"), selected_refs=refs)
+            whole.assert_not_called()
+            self.assertEqual(Workbench._import_environment_source(source, "out", selected_refs=[f"{source}::Part"]), parts)
+            whole.assert_called_once_with(source, Path("out"))
 
     def test_parameter_edits_are_saved_and_reach_engineering_profile(self):
         from main3 import make_engineering_params

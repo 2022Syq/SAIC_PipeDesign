@@ -307,7 +307,7 @@ def _shared_space_bounds(pipes: list[Any]) -> tuple[list[float], list[float], fl
     return start, goal, radius
 
 
-def planning_space_cache_key(model_dir: str | Path, pipes: list[Any], *, component_rules=None) -> str:
+def planning_space_cache_key(model_dir: str | Path, pipes: list[Any], *, component_rules=None, planning_domain=None) -> str:
     """Return a key for the CAD and geometric inputs that define a space."""
     import settings
 
@@ -338,6 +338,7 @@ def planning_space_cache_key(model_dir: str | Path, pipes: list[Any], *, compone
     }
     if component_rules is not None:
         geometry_settings["SPECIAL_COMPONENT_RULES"] = component_rules
+    from planning_domain import validate_domain
     payload = {
         "model_dir": str(model_dir),
         "files": files,
@@ -345,6 +346,7 @@ def planning_space_cache_key(model_dir: str | Path, pipes: list[Any], *, compone
         "space_goal": goal,
         "planning_radius": radius,
         "geometry_settings": geometry_settings,
+        "planning_domain": validate_domain(planning_domain),
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -441,11 +443,13 @@ def _channel_width_report(model: Any, path: Any, pipe: Any) -> dict[str, Any]:
     }
 
 
-def _temporary_run_settings(run_dir: Path, space_start, space_goal, radius):
+def _temporary_run_settings(run_dir: Path, space_start, space_goal, radius, planning_domain=None):
     import contextlib
     import settings
 
+    from planning_domain import validate_domain
     names = {
+        "PLANNING_DOMAIN": validate_domain(planning_domain),
         "OUTPUT_DIR": run_dir,
         "SPACE_JSON": run_dir / "planning_space.json",
         "SPACE_CHECKPOINT_JSON": run_dir / "planning_space_checkpoint.json",
@@ -783,7 +787,9 @@ def run_multi_pipe(
     import settings
 
     space_start, space_goal, shared_radius = _shared_space_bounds(pipes)
-    space_cache_key = planning_space_cache_key(settings.BASE_STEP_DIR, pipes)
+    from planning_domain import validate_domain
+    planning_domain = validate_domain(getattr(config, "metadata", {}).get("planning_domain"))
+    space_cache_key = planning_space_cache_key(settings.BASE_STEP_DIR, pipes, planning_domain=planning_domain)
     resolved_run_id = _safe_component(run_id or make_run_id())
     run_dir = Path(output_root).resolve() / resolved_run_id
     run_dir.mkdir(parents=True, exist_ok=False)
@@ -811,7 +817,7 @@ def run_multi_pipe(
     clearance_reports: list[dict[str, Any]] = []
 
     try:
-        with _temporary_run_settings(run_dir, space_start, space_goal, shared_radius):
+        with _temporary_run_settings(run_dir, space_start, space_goal, shared_radius, planning_domain):
             space_started = time.perf_counter()
             reused_space_path = None
             if reuse_space_json is None:

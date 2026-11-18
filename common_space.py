@@ -142,6 +142,11 @@ def get_x_range(settings) -> list[float]:
     若 settings 指定了固定 ``X_RANGE``，直接使用它；否则以 START/GOAL
     的 X 坐标为中心，并在两端增加配置的缓冲距离。
     """
+    domain = getattr(settings, "PLANNING_DOMAIN", None)
+    if domain is not None:
+        from planning_domain import validate_domain
+        low, high = validate_domain(domain)["bounds_mm"]
+        return [low[0], high[0]]
     if settings.X_RANGE is not None:
         # 显式范围具有最高优先级，并统一转换为 float。
         return [float(settings.X_RANGE[0]), float(settings.X_RANGE[1])]
@@ -157,6 +162,11 @@ def get_x_range(settings) -> list[float]:
 
 def get_yz_range(settings, ground_z: float) -> tuple[list[float], list[float]]:
     """根据地面高度和 settings 计算截面上的 Y/Z 搜索范围。"""
+    domain = getattr(settings, "PLANNING_DOMAIN", None)
+    if domain is not None:
+        from planning_domain import validate_domain
+        low, high = validate_domain(domain)["bounds_mm"]
+        return [low[1], high[1]], [low[2], high[2]]
     # Y 方向以 SECTION_CENTER_Y 为中心，向两侧展开一半宽度。
     half = float(settings.SECTION_WIDTH_Y) / 2.0
     y_range = [float(settings.SECTION_CENTER_Y) - half, float(settings.SECTION_CENTER_Y) + half]
@@ -594,7 +604,8 @@ def serialize_space(
             "pipe_spec_ids": sorted(getattr(settings, "selected_pipe_spec_ids", lambda: set())()),
             "default_obstacle_clearance": float(settings.DEFAULT_OBSTACLE_CLEARANCE),
             "default_ground_clearance": float(settings.DEFAULT_GROUND_CLEARANCE),
-            "ground_z": float(ground_z),
+            "ground_z": None if getattr(settings, "PLANNING_DOMAIN", None) else float(ground_z),
+            "planning_domain": getattr(settings, "PLANNING_DOMAIN", None),
             "section_width_y": float(settings.SECTION_WIDTH_Y),
             "section_height_above_ground": float(settings.SECTION_HEIGHT_ABOVE_GROUND),
             "section_dx": float(settings.SECTION_DX),
@@ -683,7 +694,8 @@ def compute_planning_space(settings) -> dict:
         raise RuntimeError("No obstacle CAD components found.")
 
     # 每个 ground 网格都推断一个高度，多块地面时取平均值。
-    ground_values = [infer_ground_z(g.mesh) for g in grounds]
+    ground_enabled = getattr(settings, "PLANNING_DOMAIN", None) is None
+    ground_values = [infer_ground_z(g.mesh) for g in grounds] if ground_enabled else []
     # 没有 ground 时使用保守默认值，保持流程可运行并在日志中可见。
     ground_z = float(sum(ground_values) / len(ground_values)) if ground_values else -300.0
     # 计算三维搜索域和 X/Y 采样坐标。
@@ -737,7 +749,8 @@ def compute_planning_space(settings) -> dict:
         "SOLID_FILL_FROM_BUFFER": bool(getattr(settings, "SOLID_FILL_FROM_BUFFER", True)),
     }
 
-    print(f"[SPACE] components={len(components)}, obstacles={len(obstacles)}, hard={hard_count}, soft={soft_count}, ground_z={ground_z:.3f}")
+    ground_label = f"{ground_z:.3f}" if ground_enabled else "disabled (explicit case domain)"
+    print(f"[SPACE] components={len(components)}, obstacles={len(obstacles)}, hard={hard_count}, soft={soft_count}, ground_z={ground_label}")
     print("[COMPONENTS]")
     for c in components:
         mesh_triangles = int(c.mesh.get("triangle_count", 0)) if c.mesh else 0

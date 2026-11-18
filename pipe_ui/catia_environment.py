@@ -115,18 +115,17 @@ def _product_tree_node(product: Any, path: str, *, root: bool = False) -> dict[s
     children = _product_children(product)
     all_child_nodes = [_product_tree_node(child, f"{path}/Products/{index}")
                        for index, child in enumerate(children, start=1)]
-    # Part occurrences remain counted but are not shown as selectable rows.
-    # Engineers choose Product assemblies; their child Part geometry is
-    # grouped into the selected Product during export.
-    child_nodes = [node for node in all_child_nodes if node["kind"] == "Product"]
     part_count = sum(int(node["part_count"]) for node in all_child_nodes) if all_child_nodes else 1
+    # A leaf Product occurrence represents one CATPart.  It is an assembly
+    # selection item in its own right; this tree never descends into a Part's
+    # Body/HybridBody/Shape containers.
     return {
         "ref": path,
         "label": _product_label(product, "根装配" if root else "未命名装配件"),
         "kind": "Product" if root or children else "Part",
-        "selectable": root or bool(children),
+        "selectable": True,
         "part_count": part_count,
-        "children": child_nodes,
+        "children": all_child_nodes,
     }
 
 
@@ -157,13 +156,13 @@ def _resolve_product_ref(root_product: Any, ref: str) -> Any:
 def _validate_product_refs(refs: list[str]) -> list[str]:
     cleaned = [str(ref).strip() for ref in refs if str(ref).strip()]
     if not cleaned:
-        raise ValueError("请至少选择一个 Product 装配件")
+        raise ValueError("请至少选择一个 Product 装配或 CATPart 部件")
     if len(set(cleaned)) != len(cleaned):
-        raise ValueError("Product 装配件选择重复")
+        raise ValueError("环境装配或部件选择重复")
     accepted: list[str] = []
     for ref in sorted(cleaned, key=lambda value: (value.count("/"), value)):
         if any(ref == parent or ref.startswith(parent + "/") for parent in accepted):
-            raise ValueError("不能同时选择 Product 和它的子装配件")
+            raise ValueError("不能同时选择 Product 和它的子装配或部件")
         accepted.append(ref)
     return accepted
 
@@ -310,18 +309,20 @@ def _source_document(catia: Any, source: Path):
     """Reuse a document opened in CATIA, otherwise open it read-only by policy."""
     documents = _value(catia, "Documents", "documents")
     if documents is None:
-        raise RuntimeError("CATIA 未提供 Documents 集合，无法读取环境零件")
+        raise RuntimeError("CATIA 文档服务尚未就绪，请等待启动完成并处理 CATIA 对话框后重试")
     source_resolved = source.resolve()
 
     def matches(document: Any) -> bool:
         full_name = str(_value(document, "FullName", "full_name", default="") or "")
         if full_name:
             try:
-                if Path(full_name).resolve() == source_resolved:
+                # Unsaved documents may return only a display name. Never
+                # substitute one for an explicitly selected file of that name.
+                if Path(full_name).is_absolute() and Path(full_name).resolve() == source_resolved:
                     return True
             except (OSError, ValueError):
                 pass
-        return not full_name and _name(document).casefold() == source.name.casefold()
+        return False
 
     # The active document is usually the one the engineer selected.  Checking
     # it first avoids walking every open CATIA document (large sessions can
@@ -338,7 +339,7 @@ def _source_document(catia: Any, source: Path):
     try:
         return documents.Open(str(source)), True
     except Exception as exc:
-        raise RuntimeError(f"CATIA 无法打开环境文件：{source}") from exc
+        raise RuntimeError(f"CATIA 无法打开原生文档：{source}；请检查文件及引用依赖、访问权限和 CATIA 对话框。详情：{exc}") from exc
 
 
 def _close_if_owned(document: Any, owned: bool) -> None:
@@ -417,22 +418,25 @@ def _catia_client():
         import win32com.client
         return win32com.client
     except Exception as exc:
-        raise RuntimeError("导出 CATIA 环境零件需要安装 pywin32 并启动本机 CATIA") from exc
+        raise RuntimeError("工作台缺少 CATIA COM 组件（pywin32），请使用完整工作台安装包或修复运行环境") from exc
 
 
 def _catia_application():
     try:
-        # pycatia's Dispatch wrapper connects to the running CATIA process
-        # reliably on Windows.  Its underlying COM object is still accepted
-        # by the late-bound Automation calls below.
+        # Dispatch reuses the running application or asks COM to start CATIA.
+        # Neither branch owns the process or may close the engineer's session.
         from pycatia import catia
-        return catia().com_object
-    except Exception as pycatia_error:
+        application = catia().com_object
+    except Exception:
         client = _catia_client()
         try:
-            return client.Dispatch("CATIA.Application")
+            application = client.Dispatch("CATIA.Application")
         except Exception as exc:
-            raise RuntimeError("无法连接本机 CATIA.Application，请确认 CATIA 已安装并可用") from exc
+            raise RuntimeError("无法连接或自动启动本机 CATIA.Application；请确认 CATIA 已安装、Automation 注册和许可可用，"
+                               f"并处理 CATIA 启动对话框后重试。详情：{exc}") from exc
+    if _value(application, "Documents", "documents") is None:
+        raise RuntimeError("CATIA 已连接，但文档服务尚未就绪；请等待启动完成，处理 CATIA 启动或许可对话框后重试")
+    return application
 
 
 def inspect_environment(source: str | Path) -> dict[str, Any]:
@@ -526,6 +530,30 @@ def _paste_export(catia: Any, source_document: Any, container: Any, target: Path
                 pass
 
 
+def _iges_has_non_null_directory_entity(path: Path) -> bool:
+    """Reject CATIA's nonempty type-0 placeholder, not certify CAD geometry.
+
+    Read only the fixed-width IGES Directory records. OCC still validates and
+    meshes the accepted file later; a nonzero entity alone is not that check.
+    """
+    found_directory = False
+    with path.open("rb") as stream:
+        for line in stream:
+            if len(line) < 80 or line[72:73] != b"D":
+                continue
+            try:
+                sequence, entity_type = int(line[73:80]), int(line[:8])
+            except ValueError as exc:
+                raise RuntimeError(f"CATIA IGES Directory 记录无效：{path.name}") from exc
+            if sequence % 2 == 1:
+                found_directory = True
+                if entity_type > 0:
+                    return True
+    if not found_directory:
+        raise RuntimeError(f"CATIA IGES 缺少 Directory 记录：{path.name}")
+    return False
+
+
 def _paste_product_export(catia: Any, source_document: Any, product: Any, target: Path) -> None:
     """Copy one Product occurrence into a temporary CATProduct and export it.
 
@@ -536,58 +564,89 @@ def _paste_product_export(catia: Any, source_document: Any, product: Any, target
     documents = _value(catia, "Documents", "documents")
     if documents is None:
         raise RuntimeError("CATIA 未提供 Documents 集合")
-    temporary = None
-    source_selection = None
-    target_selection = None
+    target = Path(target)
+    previous_active = _value(catia, "ActiveDocument", "active_document")
+    source_selection = _value(source_document, "Selection", "selection")
+    if source_selection is None:
+        raise RuntimeError("CATIA 文档不支持 Product Selection/PasteSpecial 导出")
+    selected_objects = []
+    selection_item = _value(source_selection, "Item2", "Item")
+    for index in range(1, int(_value(source_selection, "Count2", "Count", default=0)) + 1):
+        selected = selection_item(index)
+        value = _value(selected, "Value", "value")
+        if value is None:
+            raise RuntimeError("无法保留 CATIA 当前选择，请清除选择后重试导出")
+        selected_objects.append(value)
+    diagnostics = []
     try:
-        temporary = documents.Add("Product")
-        source_selection = _value(source_document, "Selection", "selection")
-        target_selection = _value(temporary, "Selection", "selection")
-        target_product = _collection_product(temporary)
-        if source_selection is None or target_selection is None or target_product is None:
-            raise RuntimeError("CATIA 文档不支持 Product Selection/PasteSpecial 导出")
-        source_selection.Clear()
-        source_selection.Add(product)
-        source_selection.Copy()
-        target_selection.Clear()
-        target_selection.Add(target_product)
-        try:
-            target_selection.PasteSpecial("CATProdCont")
-        except Exception as exc:
-            raise RuntimeError("CATIA PasteSpecial 无法复制 Product 装配件") from exc
-        try:
-            target_product.Update()
-        except Exception:
-            pass
-        target.parent.mkdir(parents=True, exist_ok=True)
-        ascii_dir = Path(tempfile.gettempdir()).resolve()
-        if not str(ascii_dir).isascii():
-            ascii_dir = Path("C:/v2_catia_export_tmp")
-        ascii_dir.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile(prefix="wp_product_", suffix=".igs",
-                                             dir=ascii_dir, delete=False)
-        ascii_target = Path(handle.name)
-        handle.close()
-        ascii_target.unlink(missing_ok=True)
-        try:
-            temporary.ExportData(str(ascii_target), "igs")
-            if not ascii_target.is_file() or ascii_target.stat().st_size == 0:
-                raise RuntimeError(f"CATIA Product IGES 导出没有生成有效文件：{target.name}")
-            shutil.copy2(ascii_target, target)
-        finally:
-            ascii_target.unlink(missing_ok=True)
+        # CATIA may return a type-0 placeholder even when ExportData succeeds.
+        # Only that exact failure gets one fresh-document retry; never reuse it
+        # as an obstacle or retry arbitrary Copy/Paste/Update exceptions.
+        for attempt in range(2):
+            temporary = target_selection = ascii_target = None
+            try:
+                temporary = documents.Add("Product")
+                target_selection = _value(temporary, "Selection", "selection")
+                target_product = _collection_product(temporary)
+                if target_selection is None or target_product is None:
+                    raise RuntimeError("CATIA 文档不支持 Product Selection/PasteSpecial 导出")
+                source_document.Activate()
+                source_selection.Clear()
+                source_selection.Add(product)
+                source_selection.Copy()
+                temporary.Activate()
+                target_selection.Clear()
+                target_selection.Add(target_product)
+                try:
+                    target_selection.PasteSpecial("CATProdCont")
+                except Exception as exc:
+                    raise RuntimeError(f"CATIA PasteSpecial 无法复制 Product 装配件：{target.name}") from exc
+                try:
+                    target_product.Update()
+                except Exception as exc:
+                    raise RuntimeError(f"CATIA 临时 Product 更新失败：{target.name}；{exc}") from exc
+                target.parent.mkdir(parents=True, exist_ok=True)
+                ascii_dir = Path(tempfile.gettempdir()).resolve()
+                if not str(ascii_dir).isascii():
+                    ascii_dir = Path("C:/v2_catia_export_tmp")
+                ascii_dir.mkdir(parents=True, exist_ok=True)
+                handle = tempfile.NamedTemporaryFile(prefix="wp_product_", suffix=".igs",
+                                                     dir=ascii_dir, delete=False)
+                ascii_target = Path(handle.name)
+                handle.close()
+                ascii_target.unlink(missing_ok=True)
+                temporary.ExportData(str(ascii_target), "igs")
+                if not ascii_target.is_file() or ascii_target.stat().st_size == 0:
+                    raise RuntimeError(f"CATIA Product IGES 导出没有生成有效文件：{target.name}")
+                if not _iges_has_non_null_directory_entity(ascii_target):
+                    diagnostic = target.parent / "_diagnostics" / (ascii_target.stem + ".empty.igs")
+                    diagnostic.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(ascii_target, diagnostic)
+                    diagnostics.append(str(diagnostic))
+                    if attempt == 0:
+                        continue
+                    raise RuntimeError(f"CATIA 导出了空几何：{target.name}；重新复制后仍只有空 IGES 实体。"
+                                       f"请检查来源部件的加载和几何状态。诊断文件：{'；'.join(diagnostics)}")
+                shutil.copy2(ascii_target, target)
+                return
+            finally:
+                if ascii_target is not None:
+                    ascii_target.unlink(missing_ok=True)
+                try:
+                    if target_selection is not None:
+                        target_selection.Clear()
+                except Exception:
+                    pass
+                _close_if_owned(temporary, True)
     finally:
-        for selection in (source_selection, target_selection):
-            try:
-                if selection is not None:
-                    selection.Clear()
-            except Exception:
-                pass
-        if temporary is not None:
-            try:
-                temporary.Close()
-            except Exception:
-                pass
+        try:
+            source_document.Activate()
+            source_selection.Clear()
+            for obj in selected_objects:
+                source_selection.Add(obj)
+        finally:
+            if previous_active is not None:
+                previous_active.Activate()
 
 
 def export_environment_parts(source: str | Path, output_dir: str | Path,
@@ -647,12 +706,63 @@ def export_environment_parts(source: str | Path, output_dir: str | Path,
         _close_if_owned(source_document, bool(owned))
 
 
+def export_flat_catpart(source: str | Path, output_dir: str | Path) -> dict[str, Any]:
+    """Export one whole CATPart without exposing its internal containers."""
+    source = Path(source).resolve()
+    output_dir = Path(output_dir).resolve()
+    if not source.is_file():
+        raise FileNotFoundError(f"CATIA 环境文件不存在：{source}")
+    if source.suffix.lower() != ".catpart":
+        raise ValueError("整体 CATPart 导出必须提供 CATPart 文件")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    catia = _catia_application()
+    source_document = owned = None
+    try:
+        source_document, owned = _source_document(catia, source)
+        if _collection_part(source_document) is None:
+            raise ValueError(f"环境文件不是可读取的 CATPart：{source.name}")
+        name = f"{_safe_stem(source.stem)}.igs"
+        target = output_dir / name
+        # ExportData reads the complete Part; it never saves the source or
+        # turns Body/HybridBody names into inferred assembly selection items.
+        ascii_dir = Path(tempfile.gettempdir()).resolve()
+        if not str(ascii_dir).isascii():
+            ascii_dir = Path("C:/v2_catia_export_tmp")
+        ascii_dir.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(prefix="wp_whole_part_", suffix=".igs",
+                                             dir=ascii_dir, delete=False)
+        ascii_target = Path(handle.name)
+        handle.close()
+        ascii_target.unlink(missing_ok=True)
+        try:
+            source_document.ExportData(str(ascii_target), "igs")
+            if not ascii_target.is_file() or ascii_target.stat().st_size == 0:
+                raise RuntimeError(f"CATIA IGES 导出没有生成有效文件：{target.name}")
+            shutil.copy2(ascii_target, target)
+        finally:
+            ascii_target.unlink(missing_ok=True)
+        manifest_parts = [{
+            "id": _stable_id(source, "Part"),
+            "label": source.stem,
+            "source_ref": f"{source}::Part",
+            "container_path": "Part",
+            "source": str(source),
+            "container_type": "Part",
+            "name": name,
+            "path": str(target),
+        }]
+        write_manifest(output_dir, manifest_parts)
+        return {"source": str(source), "output_dir": str(output_dir), "parts": manifest_parts}
+    finally:
+        _close_if_owned(source_document, bool(owned))
+
+
 def export_product_parts(source: str | Path, output_dir: str | Path,
                          selected_refs: list[str]) -> dict[str, Any]:
     """Export selected CATProduct occurrences as one environment object each.
 
-    A Product occurrence is copied to a temporary CATProduct through CATIA's
-    PasteSpecial operation.  Its child Part geometry remains one grouped
+    A Product or leaf Part occurrence is copied to a temporary CATProduct
+    through CATIA's PasteSpecial operation.  Its geometry remains one grouped
     obstacle, while the occurrence path keeps repeated instances distinct.
     """
     source = Path(source).resolve()
@@ -664,6 +774,7 @@ def export_product_parts(source: str | Path, output_dir: str | Path,
     refs = _validate_product_refs(selected_refs)
     output_dir.mkdir(parents=True, exist_ok=True)
     catia = _catia_application()
+    previous_active = _value(catia, "ActiveDocument", "active_document")
     source_document = owned = None
     try:
         source_document, owned = _source_document(catia, source)
@@ -701,7 +812,7 @@ def export_product_parts(source: str | Path, output_dir: str | Path,
                 "source_ref": f"{source}::{ref}",
                 "container_path": ref,
                 "source": str(source),
-                "container_type": "Product",
+                "container_type": item["kind"],
                 "geometry_count": item["part_count"],
                 "name": name,
                 "path": str(target),
@@ -710,3 +821,5 @@ def export_product_parts(source: str | Path, output_dir: str | Path,
         return {"source": str(source), "output_dir": str(output_dir), "parts": manifest_parts}
     finally:
         _close_if_owned(source_document, bool(owned))
+        if previous_active is not None:
+            previous_active.Activate()

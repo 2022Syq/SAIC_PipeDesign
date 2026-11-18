@@ -49,15 +49,16 @@ def _file_version(path: str) -> list[int] | None:
 
 @contextmanager
 def _document(path: str | None):
+    source = Path(path).resolve() if path else None
+    if source is not None:
+        if source.suffix.casefold() not in {".catpart", ".catproduct"}:
+            raise ValueError("请选择 CATPart 或 CATProduct 参考点文档")
+        if not source.is_file():
+            raise FileNotFoundError(f"CATIA 参考点文档不存在：{source}")
     catia = _catia_application()
     document, owned = None, False
     try:
-        if path:
-            source = Path(path).resolve()
-            if source.suffix.casefold() not in {".catpart", ".catproduct"}:
-                raise ValueError("请选择 CATPart 或 CATProduct 参考点文档")
-            if not source.is_file():
-                raise FileNotFoundError(f"CATIA 参考点文档不存在：{source}")
+        if source is not None:
             document, owned = _source_document(catia, source)
         else:
             document = _value(catia, "ActiveDocument")

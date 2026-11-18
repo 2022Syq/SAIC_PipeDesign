@@ -41,6 +41,7 @@ def fresh_draft():
                    "start_id": "p1", "goal_id": "p2",
                    "start_direction": {"mode": "axis", "vector": [1, 0, 0]},
                    "goal_direction": {"mode": "vector", "vector": [0, -3, 0]},
+                   "hanger_state": "none", "hanger_ids": [],
                    "config": {}}],
     }
 
@@ -51,7 +52,7 @@ def test_legacy_round_trip_keeps_exact_endpoints_engineering_and_metadata():
     loaded = json.loads(json.dumps(draft, ensure_ascii=False))
     rebuilt = build_config(loaded)
     assert asdict(rebuilt) == asdict(config)
-    assert len(draft["candidates"]) == 8
+    assert len(draft["candidates"]) == 12
     assert all(c["legacy"] for c in draft["candidates"])
 
 
@@ -239,3 +240,95 @@ def test_validation_result_is_deep_copy_of_nested_engineering_data():
     result = validate_draft(draft)
     result["pipes"][0]["config"]["required_hangers"][0]["point"] = [999, 0, 0]
     assert draft["pipes"][0]["config"]["required_hangers"][0]["point"] != [999, 0, 0]
+
+
+def two_point_draft(reversed_direction=False):
+    draft = fresh_draft()
+    draft["candidates"].append(point("helper", [100, 100, 0]))
+    for end in ("start", "goal"):
+        draft["pipes"][0][f"{end}_direction"] = {
+            "mode": "two_points", "endpoint_id": draft["pipes"][0][f"{end}_id"],
+            "point_id": "helper", "reversed": reversed_direction,
+            "vector": [999, 0, 0],  # Clients cannot choose a different vector.
+        }
+    return draft
+
+
+@pytest.mark.parametrize("reversed_direction,sign", [(False, 1), (True, -1)])
+def test_two_points_compute_start_leaving_goal_entering_and_reversal(reversed_direction, sign):
+    draft = two_point_draft(reversed_direction)
+    normalized = validate_draft(draft)
+    row = normalized["pipes"][0]
+    diagonal = 2 ** -.5
+    assert row["start_direction"]["vector"] == pytest.approx([sign * diagonal, sign * diagonal, 0])
+    assert row["goal_direction"]["vector"] == pytest.approx([sign * diagonal, -sign * diagonal, 0])
+    assert row["start_direction"]["endpoint_id"] == "p1"
+    assert row["goal_direction"]["endpoint_id"] == "p2"
+    assert row["start_direction"]["point_id"] == row["goal_direction"]["point_id"] == "helper"
+    assert draft["pipes"][0]["start_direction"]["vector"] == [999, 0, 0]
+    pipe = build_config(json.loads(json.dumps(normalized))).pipes[0]
+    assert pipe.start_dir == pytest.approx([sign * 10 * diagonal, sign * 10 * diagonal, 0])
+    assert pipe.goal_dir == pytest.approx([200 + sign * 10 * diagonal, -sign * 10 * diagonal, 0])
+
+
+def test_direction_helper_may_be_another_endpoint_and_reused_by_multiple_pipes():
+    draft = two_point_draft()
+    second = {"pipe_id": "管2", "pipe_spec": "metal_9", "enabled": False,
+              "start_id": "helper", "goal_id": None,
+              "start_direction": {"mode": "two_points", "endpoint_id": "helper", "point_id": "p2"}}
+    draft["pipes"].append(second)
+    assert len(validate_draft(draft)["pipes"]) == 2
+    assert build_config(draft).pipes[0].start == (0, 0, 0)
+
+
+@pytest.mark.parametrize("point_id", ["p1", "unused"])
+def test_two_points_reject_coincident_coordinates_even_for_distinct_objects(point_id):
+    draft = two_point_draft()
+    draft["pipes"][0]["start_direction"]["point_id"] = point_id
+    with pytest.raises(ValueError, match="坐标重合"):
+        validate_draft(draft)
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"endpoint_id": "p2"}, "与当前端点不一致"),
+    ({"point_id": "missing"}, "引用无效"),
+    ({"reversed": "false"}, "反向状态格式无效"),
+])
+def test_two_points_reject_invalid_identity_or_reversal(change, message):
+    draft = two_point_draft()
+    draft["pipes"][0]["start_direction"].update(change)
+    with pytest.raises(ValueError, match=message):
+        validate_draft(draft)
+
+
+def test_two_points_reject_line_as_helper():
+    draft = two_point_draft()
+    draft["candidates"][-1].update(kind="line", direction=[0, 1, 0])
+    with pytest.raises(ValueError, match="引用无效"):
+        validate_draft(draft)
+
+
+def test_two_point_refresh_recomputes_measured_vector_and_retains_missing_helper_stale():
+    draft = two_point_draft(True)
+    refreshed = copy.deepcopy(draft["candidates"])
+    refreshed[-1]["point"] = [100, 0, 0]
+    moved = merge_candidates(draft, {"source": draft["source"], "candidates": refreshed})
+    assert moved["pipes"][0]["start_direction"]["vector"] == [-1, 0, 0]
+    assert moved["pipes"][0]["goal_direction"]["vector"] == [-1, 0, 0]
+    missing = merge_candidates(moved, {"source": draft["source"], "candidates": refreshed[:-1]})
+    assert next(p for p in missing["candidates"] if p["id"] == "helper")["stale"] is True
+    assert validate_draft(missing)["pipes"][0]["start_direction"]["point_id"] == "helper"
+    with pytest.raises(ValueError, match="方向辅助点已失效"):
+        build_config(missing)
+    restored = merge_candidates(missing, {"source": draft["source"], "candidates": refreshed})
+    assert build_config(restored).pipes[0].start_dir == (-10, 0, 0)
+
+
+def test_two_point_refresh_does_not_replace_missing_helper_by_same_name_or_position():
+    draft = two_point_draft()
+    refreshed = copy.deepcopy(draft["candidates"])
+    refreshed[-1]["id"] = "replacement"
+    missing = merge_candidates(draft, {"source": draft["source"], "candidates": refreshed})
+    assert missing["pipes"][0]["start_direction"]["point_id"] == "helper"
+    with pytest.raises(ValueError, match="方向辅助点已失效"):
+        build_config(missing)

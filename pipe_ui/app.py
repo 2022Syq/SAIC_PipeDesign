@@ -100,12 +100,16 @@ class Workbench:
         if self.config:
             self.config = with_specs(self.config, {p.pipe_id: p.pipe_spec for p in self.config.pipes})
         self.endpoint_draft = from_config(self.config)
-        self.model_dir = Path(model_dir or settings.BASE_STEP_DIR).resolve()
+        explicit_input = config_path is not None or model_dir is not None
+        self.model_dir = Path(model_dir or (settings.BASE_STEP_DIR if explicit_input else
+                                           OUTPUT / "empty_projects" / stamp())).resolve()
+        if not explicit_input:
+            self.model_dir.mkdir(parents=True, exist_ok=True)
         self.environment_rules_path = OUTPUT / "environment_parts.json"
         self.part_rules = {}
         self.selected_part = None
         self.environment_dirty = False
-        if self.environment_rules_path.is_file():
+        if explicit_input and self.environment_rules_path.is_file():
             saved_environment = read_json(self.environment_rules_path)
             saved_dir = Path(saved_environment["model_dir"]).resolve()
             if model_dir is None and saved_dir.is_dir():
@@ -123,7 +127,8 @@ class Workbench:
         self.revision = 0
         self.saved = None
         self.result_project = None
-        self.point_source = Path(points_path or config_path).name if (points_path or config_path) else "尚未读取管路点"
+        self.point_source = ("显式配置来源：" + Path(points_path or config_path).name
+                             if (points_path or config_path) else "空工程 · 尚未读取管路点")
         self.token = secrets.token_urlsafe(32)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.lock = threading.RLock()
@@ -189,12 +194,15 @@ class Workbench:
         with self.lock:
             pipes = list(self.config.pipes) if self.config else []
             lookup = {p.pipe_id: p for p in pipes}
+            sources = {p.get("source") for p in parts_in(self.model_dir) if p.get("source")} if self.model_dir.is_dir() else set()
             return {"token": self.token, "revision": self.revision, "stage": self.stage,
                     "legacy_readonly": self._legacy_routes(),
                     "prices": copy.deepcopy(getattr(self, "prices", default_prices())),
                     "costs": build_costs(self.routes, self.config, getattr(self, "prices", default_prices())),
                     "optimization_candidate": self._candidate_view(),
                     "model_name": self.model_dir.name,
+                    "environment_source_path": next(iter(sources)) if len(sources) == 1 else None,
+                    "planning_domain": self._draft().get("metadata", {}).get("planning_domain"),
                     "point_source": self.point_source,
                     "endpoint_draft": copy.deepcopy(self._draft()),
                     "spec_parameter_templates": {spec: parameter_rows(SimpleNamespace(
@@ -253,15 +261,35 @@ class Workbench:
     def _draft(self):
         return getattr(self, "endpoint_draft", None) or from_config(self.config)
 
+    def _with_current_environment_domain(self, config):
+        """Point-only imports retain the selected environment's search bounds."""
+        metadata = dict(config.metadata)
+        metadata.pop("planning_domain", None)
+        domain = self._draft().get("metadata", {}).get("planning_domain")
+        if domain is not None:
+            metadata["planning_domain"] = copy.deepcopy(domain)
+        return replace(config, metadata=metadata)
+
     def _input_draft(self, args):
         """Browser edits assignments; measured identities and coordinates stay server-owned."""
         current = self._draft()
         draft = copy.deepcopy(args.get("draft", current))
-        for key in ("candidates", "source", "scope_ids"):
+        for key in ("candidates", "source", "scope_ids", "binding_refresh"):
             if key in current:
                 draft[key] = copy.deepcopy(current[key])
             else:
                 draft.pop(key, None)
+        current_rows = {row["pipe_id"]: row for row in current.get("pipes", [])}
+        for row in draft.get("pipes", []):
+            original = current_rows.get(row.get("pipe_id"), {})
+            row.setdefault("hanger_state", original.get("hanger_state", "unset"))
+            row.setdefault("hanger_ids", copy.deepcopy(original.get("hanger_ids", [])))
+        # The search domain belongs to the imported environment, not to a
+        # browser's stale copy of its previous project metadata.
+        domain = current.get("metadata", {}).get("planning_domain")
+        draft.setdefault("metadata", {}).pop("planning_domain", None)
+        if domain is not None:
+            draft["metadata"]["planning_domain"] = copy.deepcopy(domain)
         return validate_draft(draft)
 
     def _accept_draft(self, draft):
@@ -293,7 +321,13 @@ class Workbench:
         result["scope_ids"] = args.get("scope_ids", [])
         self._accept_draft(merge_candidates(draft, result))
         self.point_source = result["source"]["label"]
-        return {"message": "已读取参考点线"}
+        report = self.endpoint_draft.get("binding_refresh", {})
+        notice = "失效绑定需重新选择，不能用于规划。" if report.get("stale") else ""
+        if report.get("legacy_retained"):
+            notice += "旧工程坐标已保留，不代表新来源已确认。"
+        return {"message": (f"已读取参考点线；绑定候选保留 {report.get('retained', 0)} 个，"
+                            f"旧工程保留 {report.get('legacy_retained', 0)} 个，"
+                            f"失效 {report.get('stale', 0)} 个；清除未使用旧候选 {report.get('removed_unused', 0)} 个。{notice}")}
 
     def do_update_draft(self, args):
         if self.stage != "configure":
@@ -352,6 +386,7 @@ class Workbench:
                 raise ValueError("新点组包含挂点但没有明确的管路归属配置。请先提供挂点绑定，软件不会按名字猜测。")
             config = RunConfig.from_dict({"pipes": [{**p, "pipe_spec": "metal_9",
                 "pipe_segments": [default_hose("metal_9")]} for p in points["pipes"]]})
+        config = self._with_current_environment_domain(config)
         write_json(OUTPUT / "measured_points.json", points)
         self.config = config
         self.endpoint_draft = from_config(config)
@@ -371,22 +406,18 @@ class Workbench:
             from .catia_environment import inspect_product_tree
             preview = inspect_product_tree(source)
             self.pending_environment_source = source
-            return {"message": "已读取 CATProduct，请选择需要约束的装配件",
+            return {"message": "可整选 Product，或选择子 Product / CATPart；选中父节点后子项不重复导出。",
                     "selection_required": True, "selection_kind": "product",
                     "product_tree": preview["product_tree"]}
-        if source.suffix.lower() == ".catpart":
-            self.pending_environment_source = None
-            raise ValueError(
-                "该 CATPart 没有可读取的 Product 装配树，不能按装配体选择。"
-                "请提供对应的原始 CATProduct；如果只需要整体环境，请先导出整体 IGS 后选择该 IGS。"
-            )
         self.pending_environment_source = None
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
         parts = self._import_environment_source(source, folder)
         write_manifest(folder, parts)
         self._adopt_environment(folder, parts, {}, parts[0]["name"])
-        return {"message": f"已导入 {len(parts)} 个环境零件", "reset_models": True}
+        message = ("已将 CATPart 整体导入为 1 个环境对象" if source.suffix.lower() == ".catpart"
+                   else f"已导入 {len(parts)} 个环境零件")
+        return {"message": message, "reset_models": True}
 
     def do_choose_model_selection(self, args):
         if self.stage != "configure":
@@ -402,7 +433,7 @@ class Workbench:
         if source.suffix.lower() == ".catproduct":
             from .catia_environment import export_product_parts
             result = export_product_parts(source, folder, refs)
-            message = f"已导入 {len(result['parts'])} 个 Product 装配件"
+            message = f"已导入 {len(result['parts'])} 个环境装配或部件"
         else:
             raise ValueError("待确认的 CATIA 环境文件类型无效，请重新选择")
         parts = result["parts"]
@@ -415,14 +446,16 @@ class Workbench:
     def _import_environment_source(source, folder, selected_refs=None):
         """CATIA 按原生对象导出；中性文件保留原文件坐标。"""
         source, folder = Path(source).resolve(), Path(folder)
-        if source.suffix.lower() in {".catpart", ".catproduct"}:
-            if source.suffix.lower() == ".catpart" and not selected_refs:
-                raise ValueError(
-                    "CATPart 只有 Body/HybridBody 容器，无法恢复 Product 装配体；"
-                    "请使用原始 CATProduct，或先导出整体 IGS。"
-                )
-            from .catia_environment import export_environment_parts
-            return export_environment_parts(source, folder, selected_refs=selected_refs)["parts"]
+        if source.suffix.lower() == ".catpart":
+            from .catia_environment import export_environment_parts, export_flat_catpart
+            # Only an existing manifest's explicit legacy container reference
+            # retains per-Body update behavior. New CATPart input is one object.
+            if selected_refs and all(str(ref).split("::", 1)[-1].startswith(("Body/", "HybridBody/"))
+                                     for ref in selected_refs):
+                return export_environment_parts(source, folder, selected_refs=selected_refs)["parts"]
+            return export_flat_catpart(source, folder)["parts"]
+        if source.suffix.lower() == ".catproduct":
+            raise ValueError("请通过“选择环境模型”读取 CATProduct 并选择装配或部件")
         if source.suffix.lower() not in {".igs", ".iges", ".step", ".stp"}:
             raise ValueError("请选择 IGES、STEP 或 CATIA 环境文件")
         shutil.copy2(source, folder / source.name)
@@ -439,7 +472,20 @@ class Workbench:
     def _adopt_environment(self, folder, parts, rules, selected_name):
         if not parts:
             raise ValueError("未找到可用于环境的实体或曲面")
+        from planning_domain import source_case_domain, domain_from_parts
+        for item in parts:
+            if "planning_domain" not in item and item.get("source"):
+                domain = source_case_domain(item["source"])
+                if domain is not None:
+                    item["planning_domain"] = domain
+        domain = domain_from_parts(parts)
+        write_manifest(folder, parts)
+        draft = copy.deepcopy(self._draft())
+        draft.setdefault("metadata", {}).pop("planning_domain", None)
+        if domain is not None:
+            draft["metadata"]["planning_domain"] = domain
         new_models = ModelStore(folder, OUTPUT / "mesh_cache")
+        self.endpoint_draft = draft
         # 首次改变默认 base 时也保留旧目录。每次更新都写新目录，不覆盖
         # 用户原始输入及已保存工程引用的版本。
         self.models.close()
@@ -534,6 +580,8 @@ class Workbench:
         data = read_json(path)
         if data.get("project_kind") == "endpoint_draft" or ("pipes" in data and "config" not in data):
             config = RunConfig.from_dict(data) if "pipes" in data else None
+            if config is not None and "model_dir" not in data:
+                config = self._with_current_environment_domain(config)
             draft = validate_draft(data["endpoint_draft"]) if config is None else from_config(config)
             model_dir = Path(data.get("model_dir", self.model_dir))
             if not model_dir.is_dir():
@@ -547,7 +595,8 @@ class Workbench:
             self.endpoint_draft = draft
             self.routes, self.space_path, self.models_by_pipe = [], None, {}
             self.stage = "configure"
-            self.point_source = data.get("point_source", (draft.get("source") or {}).get("label", Path(path).name))
+            self.point_source = data.get("point_source", (draft.get("source") or {}).get(
+                "label", ("旧工程来源：" if config is not None else "输入草稿：") + Path(path).name))
             if config is None:
                 self.part_rules = data.get("part_rules", {})
                 self.selected_part = data.get("selected_part")
@@ -732,7 +781,8 @@ class Workbench:
                 try:
                     cache_record = read_json(cache_manifest)
                     expected_key = planning_space_cache_key(self.model_dir, config.pipes,
-                                                            component_rules=effective_part_rules)
+                                                            component_rules=effective_part_rules,
+                                                            planning_domain=config.metadata.get("planning_domain"))
                     if cache_record.get("cache_key") == expected_key:
                         reuse_space_json = candidate_space
                 except (OSError, ValueError, KeyError):
@@ -1043,11 +1093,8 @@ def main():
     parser.add_argument("--model-dir", type=Path)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    # The existing workspace input is the initial project, not an inferred CAD
-    # association. New input is selected through the workbench import controls.
-    config = args.config or ROOT / "outputs" / "multi_pipe_config_20261010.json"
-    points = args.points or (ROOT / "outputs" / "measured_points_20261010.json" if args.config is None else None)
-    app = Workbench(config if config.is_file() else None, points if points and points.is_file() else None, args.model_dir)
+    # A new session starts empty; historical inputs require an explicit choice.
+    app = Workbench(args.config, args.points, args.model_dir)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.app = app
     url = f"http://127.0.0.1:{args.port}"

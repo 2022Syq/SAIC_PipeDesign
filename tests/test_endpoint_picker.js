@@ -4,7 +4,8 @@ const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/st
 const root=path.resolve(__dirname,".."),source=fs.readFileSync(path.join(root,"pipe_ui/static/endpoint-picker.js"),"utf8");
 const elements=new Map();
 function makeNode(text=""){
-  return {value:"",hidden:false,textContent:text,children:[],attributes:{},dataset:{},
+  return {value:"",hidden:false,textContent:text,children:[],attributes:{},dataset:{},style:{},open:false,
+    get options(){return this.children;},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},
     setAttribute(key,value){this.attributes[key]=value;},querySelector(){return null;},
     classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);}};
 }
@@ -20,6 +21,7 @@ const scope={assert,console,$:node,clone:obj=>JSON.parse(JSON.stringify(obj)),
   setStatus(message){scope.status=message;},schedule(){},renderList(){},renderParameters(){},renderControls(){},
   project:p=>p,element:(_tag,text)=>makeNode(text),document:{querySelectorAll:()=>[]},dot:(a,b)=>a.reduce((sum,n,i)=>sum+n*b[i],0)};
 vm.createContext(scope);vm.runInContext(source,scope,{filename:"endpoint-picker.js"});
+vm.runInContext(fs.readFileSync(path.join(root,"pipe_ui/static/hanger-picker.js"),"utf8"),scope,{filename:"hanger-picker.js"});
 vm.runInContext(`
   const realRenderCandidates=renderCandidates;renderCandidates=()=>{};
   endpointDraft={source:null,metadata:{},double_clamps:[],candidates:[
@@ -70,22 +72,46 @@ vm.runInContext(`
   $('directionMode').value='axis';$('directionAxis').value='0,0,1';directionReversed=false;
   assert.deepEqual([...readEndpointDirection().vector],[0,0,1]);
   directionReversed=true;assert.equal(readEndpointDirection().vector[2],-1);
-  $('directionMode').value='vector';$('directionX').value='';$('directionY').value='0';$('directionZ').value='0';
-  assert.throws(()=>readEndpointDirection(),/请填写/);
-  $('directionX').value='0';assert.throws(()=>readEndpointDirection(),/不能全部为 0/);
-  $('directionX').value='Infinity';assert.throws(()=>readEndpointDirection(),/有限数值/);
+  $('directionMode').value='two_points';directionTarget={pipe_id:'A',end:'start'};$('directionPoint').value='b';directionReversed=false;
+  const twoPointStart=readEndpointDirection();assert.equal(twoPointStart.endpoint_id,'a');assert.equal(twoPointStart.point_id,'b');
+  assert.deepEqual([...twoPointStart.vector],[1,0,0],'helper can be another occupied endpoint');
+  directionReversed=true;assert.equal(readEndpointDirection().vector[0],-1);
+  directionTarget={pipe_id:'A',end:'goal'};$('directionPoint').value='a';directionReversed=false;
+  assert.equal(readEndpointDirection().vector[0],1,'goal automatically enters from helper toward endpoint');
+  directionReversed=true;assert.equal(readEndpointDirection().vector[0],-1);
+  directionTarget={pipe_id:'A',end:'start'};$('directionPoint').value='same-coordinate';
+  assert.throws(()=>readEndpointDirection(),/坐标重合/,'different identities at the same position cannot form a direction');
+  $('directionPoint').value='line';assert.throws(()=>readEndpointDirection(),/辅助点/);
+  endpointCandidate('b').stale=true;$('directionPoint').value='b';assert.throws(()=>readEndpointDirection(),/辅助点/);endpointCandidate('b').stale=false;
+  $('directionMode').value='vector';assert.throws(()=>readEndpointDirection(),/请选择方向来源/,'manual XYZ mode is unavailable');
+  endpointDraft.pipes[0].start_direction={mode:'vector',vector:[0.6,0.8,0]};
+  openEndpointDirection('A','start');assert.equal($('directionMode').value,'legacy');
+  assert.equal($('directionLegacyBox').hidden,false);assert.equal($('directionReverse').disabled,true);
+  assert.deepEqual([...readEndpointDirection().vector],[0.6,0.8,0],'legacy vector remains unchanged and read-only');
+  assert.equal(readEndpointDirection().mode,'vector','opening legacy vector does not change stored mode');
+  $('directionDialog').close();
   $('directionMode').value='line';$('directionLine').value='line';directionReversed=false;
   assert.equal(readEndpointDirection().vector[1],-1);
   directionReversed=true;assert.equal(readEndpointDirection().vector[1],1);
   endpointDraft.pipes[0].start_id=null;assert.equal(endpointOwner('a'),null,'clearing releases occupancy');
+  endpointDraft.pipes[0].start_direction={mode:'two_points',endpoint_id:'a',point_id:'b',reversed:false,vector:[1,0,0]};
+  endpointSlot={pipe_id:'A',end:'start'};endpointSelect('a');
+  assert.equal(endpointDraft.pipes[0].start_direction,null,'assigning a changed endpoint clears its old two-point pairing');
+  endpointDraft.pipes[0].start_direction={mode:'two_points',endpoint_id:'a',point_id:'b',reversed:false,vector:[1,0,0]};
+  endpointCandidate('b').stale=true;renderEndpointPipes();
+  function allText(node){return [node.textContent,...node.children.flatMap(allText)];}
+  assert.ok(allText($('pipeList')).includes('重选方向'),'stale helper is visible in its pipe card');
+  endpointCandidate('b').stale=false;selectedCandidateId='b';
   endpointDraft.pipes[0].start_direction={mode:'line',line_id:'line',vector:[0,1,0]};
   endpointCandidate('line').stale=true;renderEndpointPipes();
-  function allText(node){return [node.textContent,...node.children.flatMap(allText)];}
   assert.ok(allText($('pipeList')).includes('重选方向'),'stale direction is visible in its pipe card');
   renderCandidates=realRenderCandidates;renderCandidates();
   const selectedButton=$('candidateList').children.find(node=>node.attributes['aria-pressed']==='true');
   assert.equal(selectedButton.dataset.candidateId,'b','list highlights the canvas-selected candidate');
   assert.equal($('candidateList').children.length,3,'same-coordinate points remain separately available');
+  endpointDraft.binding_refresh={retained:0,legacy_retained:1,stale:2,removed_unused:1};renderCandidates();
+  assert.match($('referenceBindingStatus').textContent,/失效绑定需重新选择，不能用于规划/);
+  assert.match($('referenceBindingStatus').textContent,/旧工程坐标已保留，不代表新来源已确认/);
 `,scope);
 
 // Check that the entering arrow finishes at GOAL; the leaving arrow starts at START.
@@ -99,4 +125,26 @@ assert.deepEqual(lines.slice(0,2),[["move",100,20],["line",100,-10]]);
 const app=fs.readFileSync(path.join(root,"pipe_ui/static/app.js"),"utf8");
 new vm.Script(app,{filename:"app.js"});
 assert.match(app,/if\(!last\.moved&&last\.candidate&&state\.stage==="configure"\)\{endpointSelect\(last\.candidate\.id/);
-console.log("Endpoint picker behavior checks passed");
+const html=fs.readFileSync(path.join(root,"pipe_ui/static/index.html"),"utf8");
+assert.match(html,/value="two_points">两点确定方向/);
+assert.doesNotMatch(html,/id="direction[XYZ]"|value="vector"/,'new/edit dialog has no manual XYZ inputs');
+
+// Even a single recommended Part must be explicitly selected by the engineer.
+scope.referenceCalls=[];scope.job=async(action,args)=>{
+  scope.referenceCalls.push({action,args});
+  return {source:{path:'arbitrary.CATPart',label:'任意文件名'},scopes:[
+    {id:'part',label:'任意Part',document:'arbitrary.CATPart',tree_path:'Part',recommended:true},
+    {id:'set',label:'任意Part / 几何集',document:'arbitrary.CATPart',tree_path:'Part/HybridBodies/1:集合',recommended:false}]};
+};
+(async()=>{
+  await vm.runInContext("inspectReferenceSource({path:'arbitrary.CATPart'})",scope);
+  assert.deepEqual(scope.referenceCalls.map(call=>call.action),['reference_sources']);
+  assert.equal(node('referenceDialog').open,true);
+  assert.equal(node('referenceScopeList').children[0].children[0].checked,false,'a recommendation is not a source assignment');
+  assert.equal(node('referenceScopeList').children[1].dataset.depth,'1','nested geometrical sets display below their Part');
+  scope.state.environment_source_path='assembly.CATProduct';vm.runInContext('endpointControls()',scope);
+  assert.equal(node('environmentReferences').hidden,false,'CATIA environment source can be explicitly reused');
+  scope.state.environment_source_path='flat.igs';vm.runInContext('endpointControls()',scope);
+  assert.equal(node('environmentReferences').hidden,true,'flattened exchange geometry cannot supply native references');
+  console.log("Endpoint picker behavior checks passed");
+})().catch(error=>{console.error(error);process.exitCode=1;});
