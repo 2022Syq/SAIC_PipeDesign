@@ -1,8 +1,7 @@
-"""Persistent positional waypoints and bounded local, manufacturing-aware repair."""
+"""Persistent positional waypoints and whole-route replanning."""
 from __future__ import annotations
 
 import copy
-import json
 import math
 import uuid
 
@@ -52,17 +51,23 @@ def project_exact(curve, point):
     return best
 
 
-def waypoint_report(route):
-    curve = RouteCurve(route["segments"])
-    tolerance = edit_settings(route.get("edit_settings"))["tolerance_mm"]
+def ordered_waypoint_report(segments, points, tolerance):
+    curve = RouteCurve(segments)
     rows = []
     previous = -1.
-    for item in route.get("editor_waypoints", []):
+    for item in points:
         error, station = project_exact(curve, item["point"])
+        limit = 1e-5 if item.get("source") == "hanger" else tolerance+1e-7
         rows.append({"id": item["id"], "distance_mm": error, "station": station,
-                     "valid": error <= tolerance+1e-7 and station > previous+1e-6})
+                     "valid": error <= limit and station > previous+1e-6})
         previous = station
     return {"valid": all(r["valid"] for r in rows), "tolerance_mm": tolerance, "points": rows}
+
+
+def waypoint_report(route):
+    points = route.get("ordered_waypoints", route.get("editor_waypoints", []))
+    tolerance = .1 if "ordered_waypoints" in route else edit_settings(route.get("edit_settings"))["tolerance_mm"]
+    return ordered_waypoint_report(route["segments"], points, tolerance)
 
 
 def merged_intervals(intervals):
@@ -153,6 +158,7 @@ def apply_waypoints(route, pipe, edit):
     if regions:
         segments.extend(curve.clip(cursor, curve.length))
         result["segments"] = segments
+    result.pop("ordered_waypoints", None)
     result["editor_waypoints"] = sorted(existing.values(), key=lambda p:p["station"])
     result["edit_settings"] = options
     result.pop("optimization_report", None)
@@ -192,285 +198,152 @@ def bounded_deviation(candidate, original, limit):
     return True, maximum
 
 
-PATH_WARNING_RULES = {
-    "bend_radius", "uniform_bend_radius", "bend_angle", "bend_angle_maximum", "bend_spacing",
-    "weld_point_projection", "weld_spacing", "valve_seat_projection",
-    "valve_straight", "aluminum_sleeve_back_length", "aluminum_sleeve_axis_clearance",
-    "hose_bend_radius", "hose_position_auto_shifted",
-}
+def collect_replan_waypoints(route, pipe, draft):
+    """Merge the draft without deforming the previous route."""
+    curve = RouteCurve(route["segments"])
+    points = {row["id"]: copy.deepcopy(row) for row in route.get("editor_waypoints", [])}
+    for key in draft.get("remove_ids", []):
+        if key not in points:
+            raise ValueError("要删除的途径点不存在")
+        del points[key]
+    for row in draft.get("points", []):
+        point, station = np.asarray(row["point"], dtype=float), float(row["station"])
+        if point.shape != (3,) or not np.isfinite(point).all() or not 0 < station < curve.length:
+            raise ValueError("途径点需要有限 XYZ 坐标及有效的沿线位置")
+        key = str(row.get("id") or uuid.uuid4().hex)
+        points[key] = {"id": key, "station": station, "point": point.tolist(), "source": "editor"}
+    editors = sorted(({**row, "source": "editor"} for row in points.values()), key=lambda row: row["station"])
+    hangers = []
+    previous = -1.
+    for hanger in pipe.required_hangers:
+        error, station = project_exact(curve, hanger.point)
+        if error > 1e-5 or station <= previous:
+            raise ValueError(f"原路线上的固定挂点 {hanger.name} 不符合配置顺序，无法确定本次搜索顺序")
+        hangers.append(dict(id=hanger.name, source="hanger", station=station, point=list(hanger.point)))
+        previous = station
+    ordered = sorted([*hangers, *editors], key=lambda row: row["station"])
+    return editors, ordered
 
 
-def _path_warnings(route):
-    return [item for item in route.get("constraint_report", {}).get("warnings", [])
-            if item.get("rule") in PATH_WARNING_RULES]
+def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled, progress):
+    """Search fresh guides and return the first completely verified route."""
+    from dataclasses import replace
+    from time import perf_counter
 
+    import settings
+    from main2 import DualSectionModel, build_joint_route, make_profiles, norm
+    from main3 import engineer_pipe_route, physical_bends
+    from .engineering import check_pairs, hose_entry, refresh_route, warnings_for
 
-def _path_hard_failures(route):
-    return [item for item in route.get("constraint_report", {}).get("hard_failures", [])
-            if item.get("rule") in PATH_WARNING_RULES]
-
-
-def _path_issues(route):
-    return _path_hard_failures(route)+_path_warnings(route)
-
-
-def _warning_penalty(route):
-    """Prefer candidate geometry closer to recommendations when counts tie."""
-    penalty = 0.
-    for item in route.get("constraint_report", {}).get("warnings", []):
-        if item.get("rule") not in PATH_WARNING_RULES:
-            continue
-        for actual_key, recommended_key in (("actual_deg", "recommended_deg"),
-                                             ("actual_mm", "recommended_mm")):
-            actual, recommended = item.get(actual_key), item.get(recommended_key)
-            if actual is not None and recommended is not None:
-                scale = max(abs(float(recommended)), 1.)
-                penalty += max(0., float(recommended)-float(actual))/scale
-                break
-    return penalty
-
-
-def _optimization_bounds(curve, station, influence, fixed):
-    left, right = curve.limits()
-    low, high = max(left, station-influence), min(right, station+influence)
-    if not station-low > 5 or not high-station > 5:
-        raise ValueError("途径点过于靠近端点或固定区域")
-    for start, end in fixed:
-        if start-1e-6 <= station <= end+1e-6:
-            raise ValueError("途径点落在 GUADIAN 固定区内")
-        if end < station:
-            low = max(low, end)
-        elif start > station:
-            high = min(high, start)
-    for index, piece in enumerate(curve.pieces):
-        if piece.kind != "spline":
-            continue
-        start, end = float(curve.marks[index]), float(curve.marks[index+1])
-        if start-1e-6 <= station <= end+1e-6:
-            raise ValueError("途径点落在不可重建的样条段内")
-        if end < station:
-            low = max(low, end)
-        elif start > station:
-            high = min(high, start)
-    if station-low <= 5 or high-station <= 5:
-        raise ValueError("途径点过于靠近端点或固定区域")
-    return low, high
-
-
-def _optimization_stages(requested, route_length):
-    """Try engineer settings first, then bounded relaxations of those preferences."""
-    levels = [
-        (requested["tolerance_mm"], requested["max_deviation_mm"], requested["influence_mm"]),
-        (max(requested["tolerance_mm"], 0.5), max(requested["max_deviation_mm"], 15.),
-         min(route_length, max(requested["influence_mm"], 400.))),
-        (max(requested["tolerance_mm"], 1.), max(requested["max_deviation_mm"], 25.),
-         min(route_length, max(requested["influence_mm"], 800.))),
-        (max(requested["tolerance_mm"], 2.), max(requested["max_deviation_mm"], 40.),
-         max(requested["influence_mm"], route_length)),
-        (max(requested["tolerance_mm"], 5.), max(requested["max_deviation_mm"], 40.),
-         max(requested["influence_mm"], route_length)),
-    ]
-    result = []
-    seen = set()
-    for tolerance, deviation, influence in levels:
-        values = {"tolerance_mm": float(tolerance), "max_deviation_mm": float(deviation),
-                  "influence_mm": float(influence)}
-        identity = tuple(values[key] for key in ("tolerance_mm", "max_deviation_mm", "influence_mm"))
-        if identity not in seen:
-            seen.add(identity)
-            result.append(values)
-    return result
-
-
-def optimize_route(route, pipe, model, all_routes, config, options, cancelled, progress):
-    """Search local geometry first, then widen engineer-set preferences if warnings remain."""
-    from main3 import build_line_arc_route, physical_bends, rdp, active_constraint_profile
-    from .engineering import fixed_intervals, refresh_route, hose_entry, check_pairs, warnings_for
-    if model is None:
-        raise ValueError("缺少环境校核数据，请打开包含规划空间的完整工程")
-    requested = edit_settings(options)
-    if not route.get("editor_waypoints"):
-        raise ValueError("请先应用微调，生成编辑途径点")
-    fixed = fixed_intervals(route, pipe)
-    source = RouteCurve(route["segments"], fixed)
-    stages = _optimization_stages(requested, source.length)
-    profile = active_constraint_profile(pipe.pipe_spec, pipe.planning_radius, route.get("pipe_segments"),
-                                        pipe.engineering_parameters)
-    baseline_warning_count = len(warnings_for(route))
-    best = None
-    attempts = 0
-    reasons = []
-
-    for stage_index, stage in enumerate(stages):
+    def check_cancel():
         if cancelled():
-            raise ValueError("已取消局部优化，原路线与草稿保留")
-        bounds = []
+            raise ValueError("已取消全线重新规划，原路线和草稿保留")
+
+    check_cancel()
+    started = perf_counter()
+    editors, ordered = collect_replan_waypoints(route, pipe, draft or {})
+    if not editors and not draft:
+        raise ValueError("请先添加编辑途径点")
+    source = RouteCurve(route["segments"])
+    entry = hose_entry(route, pipe)
+    ratio = entry.pop("position_s_mm", source.length*.5)/source.length
+    planning_pipe = replace(pipe, pipe_segments=(entry,), allow_hard_conflicts=False)
+    pipes = {item.pipe_id: item for item in config.pipes}
+    reserved = [(pipes[r["pipe_id"]], r) for r in all_routes if r["pipe_id"] != pipe.pipe_id]
+    search_model = model
+    if reserved:
+        search_model = DualSectionModel(model.x_sections, model.y_sections, reserved_routes=reserved,
+            pipe_radius=pipe.planning_radius,
+            required_clearance=max([pipe.required_clearance, *(p.required_clearance for p, _ in reserved)]))
+        # Only the environment point cache is independent of reserved routes.
+        search_model._point_status_cache = model._point_status_cache
+    start, goal = np.asarray(pipe.start), np.asarray(pipe.goal)
+    start_dir, goal_dir = norm(np.asarray(pipe.start_dir)-start), norm(np.asarray(pipe.goal_dir)-goal)
+    balanced, few_bends, shortest, axis_aligned, soft = make_profiles()
+    dz = float(settings.JOINT_GRID_DZ)
+    stages = [
+        ("尝试直连途径点", balanced, {"direct": True}),
+        ("快速少弯搜索", few_bends, {"weight": 3., "max_nodes": 8000}),
+        ("快速短线搜索", shortest, {"weight": 3., "max_nodes": 12000}),
+        ("扩展搜索", balanced, {"weight": 1.25, "max_nodes": 50000, "connector_radius": 4}),
+        ("扩展轴向搜索", axis_aligned, {"weight": 2., "max_nodes": 50000, "connector_radius": 4,
+                                    "keep_connectors": True}),
+        ("细网格搜索", balanced, {"weight": 2., "max_nodes": None, "grid_dz": dz/2,
+                                    "connector_radius": 5, "connector_count": 48}),
+        ("软边界搜索", soft, {"weight": 2., "max_nodes": None, "grid_dz": dz/2,
+                               "connector_radius": 5, "connector_count": 48}),
+    ]
+    attempts = []
+    guides = set()
+    for label, profile, options in stages:
+        check_cancel()
+        progress(f"全线重新规划：{label}")
+        trial = {"stage": label, "profile": profile.name, "options": options}
+        attempts.append(trial)
+        phase = perf_counter()
         try:
-            for point in route["editor_waypoints"]:
-                _, station = project_exact(source, point["point"])
-                low, high = _optimization_bounds(source, station, stage["influence_mm"], fixed)
-                previous = route.get("editor_edit", {})
-                if stage_index == 0 and previous.get("influence_mm") == requested["influence_mm"]:
-                    prior = next((interval for interval in previous.get("intervals_mm", [])
-                                  if interval[0] < station < interval[1]), None)
-                    if prior:
-                        low, high = prior
-                bounds.append([low, high])
-            bounds = merged_intervals(bounds)
-            outside = [segment for a, b in zip([0.]+[b for a, b in bounds],
-                                               [a for a, b in bounds]+[source.length])
-                       for segment in source.clip(a, b)]
-            outside_radii = [segment["radius"] for segment in outside if segment["type"] == "arc"]
-            radius = float(outside_radii[0] if outside_radii else profile["minimum_bend_radius"])
-            if any(abs(value-radius) > 1e-4 for value in outside_radii):
-                reasons.append("局部范围外已存在不统一的弯曲半径")
-                continue
-        except ValueError as exc:
-            reasons.append(str(exc))
+            guide = build_joint_route(profile, space, search_model, start, goal, start_dir, goal_dir,
+                hard_waypoints=[p.point for p in pipe.required_hangers],
+                hard_waypoint_names=[p.name for p in pipe.required_hangers],
+                route_waypoints=[row["point"] for row in ordered], cancelled=cancelled,
+                search_options={**options, "progress": lambda expanded, reached:
+                    progress(f"{label}：已搜索 {expanded} 个状态，途径点 {reached}/{len(ordered)}")})
+        except RuntimeError as exc:
+            check_cancel()
+            trial.update(search_seconds=perf_counter()-phase, reason=str(exc))
             continue
-
-        beams = [([], 0., 0)]
-        stage_attempts = 0
-        for region_index, (low, high) in enumerate(bounds):
-            original = RouteCurve(source.clip(low, high))
-            start, tangent_start = source.at(low)
-            end, tangent_end = source.at(high)
-            targets = [point for point in route["editor_waypoints"]
-                       if low < project_exact(source, point["point"])[1] < high]
-            samples = np.array([source.at(station)[0]
-                                for station in np.linspace(low, high, max(5, math.ceil((high-low)/10)+1))])
-            candidates, seen = [], set()
-            for simplify in (1., 3., 6., 10., 20.):
-                guide = rdp(samples, simplify)
-                for anchor in (max(15., radius*2), max(25., (high-low)*.15), (high-low)*.35):
-                    shifts = [np.zeros(3), *[np.eye(3)[axis]*sign*stage["max_deviation_mm"]*.5
-                                             for axis in range(3) for sign in (-1, 1)]]
-                    for shift in shifts:
-                        if cancelled():
-                            raise ValueError("已取消局部优化，原路线与草稿保留")
-                        attempts += 1
-                        stage_attempts += 1
-                        progress(f"局部优化：偏好方案 {stage_index+1}/{len(stages)}，区域 {region_index+1}/{len(bounds)}，已检查 {stage_attempts} 个候选")
-                        controls = np.vstack([start, start+tangent_start*anchor, guide[1:-1]+shift,
-                                              end-tangent_end*anchor, end])
-                        try:
-                            built = build_line_arc_route(controls, radius, 90., 4.,
-                                180.-profile["bend_angle_maximum"], minimum_straight_mm=profile["straight_minimum"])
-                            if not built["corner_angle_valid"]:
-                                continue
-                            local = RouteCurve(built["segments"])
-                            if any(point_distance(np.asarray(point["point"]), local.pieces) > stage["tolerance_mm"]
-                                   for point in targets):
-                                continue
-                            within_limit, deviation = bounded_deviation(local, original, stage["max_deviation_mm"])
-                            if not within_limit:
-                                continue
-                            identity = json.dumps(built["segments"], sort_keys=True)
-                            if identity not in seen:
-                                seen.add(identity)
-                                candidates.append((deviation, len(physical_bends(built["segments"])),
-                                                   local.length, built["segments"]))
-                        except (ValueError, RuntimeError):
-                            continue
-            if not candidates:
-                reasons.append(f"偏好方案 {stage_index+1} 的区域 {region_index+1} 未找到满足途径点与制造约束的候选")
-                beams = []
-                break
-            candidates.sort(key=lambda item: (item[1], item[0], item[2]))
-            combined = []
-            for prefix, score, bends in beams:
-                for deviation, count, _, segments in candidates[:16]:
-                    combined.append((prefix+[(low, high, segments)], max(score, deviation), bends+count))
-            beams = sorted(combined, key=lambda item: (item[2], item[1]))[:24]
-
-        stage_best = None
-        for replacements, deviation, bends in beams:
-            if cancelled():
-                raise ValueError("已取消局部优化，原路线与草稿保留")
-            segments, cursor = [], 0.
-            for low, high, local in replacements:
-                segments.extend(source.clip(cursor, low))
-                segments.extend(local)
-                cursor = high
-            segments.extend(source.clip(cursor, source.length))
-            candidate = copy.deepcopy(route)
-            candidate.update(segments=segments,
-                             edit_settings={**requested, "tolerance_mm": stage["tolerance_mm"],
-                                            "max_deviation_mm": stage["max_deviation_mm"]})
-            candidate["editor_waypoint_report"] = waypoint_report(candidate)
-            try:
-                candidate = refresh_route(candidate, pipe, hose_entry(route, pipe), model)
-            except ValueError as exc:
-                reasons.append(str(exc))
-                continue
-            paired = [candidate if item["pipe_id"] == pipe.pipe_id else copy.deepcopy(item) for item in all_routes]
+        trial.update(search_seconds=perf_counter()-phase, expanded_nodes=guide["search"]["expanded_nodes"])
+        signature = (tuple(map(tuple, guide["path"])), profile.allow_soft)
+        if signature in guides:
+            trial["reason"] = "导线与已校核候选相同"
+            continue
+        guides.add(signature)
+        check_cancel()
+        progress(f"{label}：正在校核真实圆弧、胶管及铝套")
+        phase = perf_counter()
+        try:
+            candidate = engineer_pipe_route(guide, planning_pipe, route.get("route_color", "#2563eb"),
+                collision_model=search_model, replan={"ordered_waypoints": ordered,
+                    "replan_hose_ratio": ratio, "cancelled": cancelled})
+        except (RuntimeError, ValueError) as exc:
+            check_cancel()
+            trial.update(engineering_seconds=perf_counter()-phase, reason=str(exc))
+            continue
+        trial["engineering_seconds"] = perf_counter()-phase
+        candidate.update(editor_waypoints=copy.deepcopy(editors), ordered_waypoints=copy.deepcopy(ordered),
+                         edit_settings=edit_settings({"tolerance_mm": .1}))
+        check_cancel()
+        phase = perf_counter()
+        progress("全线重新规划：正在复核整管和管间约束")
+        try:
+            # Retain the measured hose position selected by the engineering search.
+            candidate = refresh_route(candidate, pipe, hose_entry(candidate, pipe), model)
+            paired = [candidate if r["pipe_id"] == pipe.pipe_id else copy.deepcopy(r) for r in all_routes]
             check_pairs(paired, config)
-            candidate = next(item for item in paired if item["pipe_id"] == pipe.pipe_id)
-            if candidate["formal_valid"] and candidate["exportable"] and candidate["editor_waypoint_report"]["valid"]:
-                bounded, final_deviation = bounded_deviation(RouteCurve(candidate["segments"]), source,
-                                                             stage["max_deviation_mm"])
-                if not bounded:
-                    reasons.append("最终胶管替换后超出本轮优化偏移范围")
-                    continue
-                deviation = final_deviation
-                all_warning_count = len(warnings_for(candidate))
-                if all_warning_count > baseline_warning_count:
-                    continue
-                rank = (len(_path_issues(candidate)), all_warning_count, _warning_penalty(candidate),
-                        stage_index, deviation, bends, RouteCurve(segments).length)
-                if stage_best is None or rank < stage_best[0]:
-                    stage_best = (rank, candidate, candidate["segments"], bounds, radius, deviation, stage)
-                continue
-            reasons.extend(str(item.get("rule")) for item in candidate.get("constraint_report", {}).get("hard_failures", []))
-            if candidate.get("hard_conflicts") or candidate.get("inter_pipe_conflicts"):
-                reasons.append("环境或管间冲突")
-        if stage_best:
-            if best is None or stage_best[0] < best[0]:
-                best = stage_best
-            # Further relaxation cannot improve on zero geometry-related issues.
-            if stage_best[0][0] == 0:
-                break
-
-    if best is None:
-        raise ValueError("局部候选未通过整根校核："+"、".join(sorted(set(reasons))+["原路线保留，请调整点或范围"]))
-
-    _, candidate, segments, bounds, radius, deviation, effective = best
-    for point, check in zip(candidate["editor_waypoints"], candidate["editor_waypoint_report"]["points"]):
-        point["station"] = check["station"]
-    before_all = warnings_for(route)
-    after_all = warnings_for(candidate)
-    before_rules = route.get("constraint_report", {}).get("warnings", [])
-    after_rules = candidate.get("constraint_report", {}).get("warnings", [])
-    before_path = _path_warnings(route)
-    after_path = _path_warnings(candidate)
-    before_path_hard = _path_hard_failures(route)
-    after_path_hard = _path_hard_failures(candidate)
-    waypoint_error = max((item["distance_mm"] for item in candidate["editor_waypoint_report"]["points"]), default=0.)
-    candidate["optimization_report"] = {
-        "method": "bounded_local_uniform_radius", "source_intervals_mm": bounds,
-        "requested_settings": requested,
-        "effective_settings": {"tolerance_mm": effective["tolerance_mm"],
-                               "max_deviation_mm": effective["max_deviation_mm"],
-                               "influence_mm": effective["influence_mm"]},
-        "settings_relaxed": {key: {"requested": requested[key], "effective": effective[key]}
-                              for key in requested if requested[key] != effective[key]},
-        "waypoint_max_error_mm": waypoint_error,
-        "max_observed_deviation_mm": deviation, "candidates_checked": attempts, "radius_mm": radius,
-        "before_length_mm": source.length, "after_length_mm": RouteCurve(segments).length,
-        "before_bends": len(physical_bends(route["segments"])),
-        "after_bends": len(physical_bends(segments)),
-        "warnings_before": before_all, "warnings_after": after_all,
-        "all_warnings_before_count": len(before_all), "all_warnings_after_count": len(after_all),
-        "path_issues_before": len(before_path)+len(before_path_hard),
-        "path_issues_after": len(after_path)+len(after_path_hard),
-        "path_warnings_before": len(before_path), "path_warnings_after": len(after_path),
-        "path_hard_failures_before": len(before_path_hard),
-        "path_hard_failures_after": len(after_path_hard),
-        "path_warning_penalty_before": _warning_penalty(route),
-        "path_warning_penalty_after": _warning_penalty(candidate),
-        "constraint_warnings_before": len(route.get("constraint_report", {}).get("warnings", [])) +
-                                      len(route.get("constraint_report", {}).get("hard_failures", [])),
-        "constraint_warnings_after": len(candidate.get("constraint_report", {}).get("warnings", [])) +
-                                     len(candidate.get("constraint_report", {}).get("hard_failures", [])),
-    }
-    return candidate
+        except ValueError as exc:
+            trial.update(validation_seconds=perf_counter()-phase, reason=str(exc))
+            continue
+        trial["validation_seconds"] = perf_counter()-phase
+        check_cancel()
+        if not all(r.get("formal_valid") and r.get("exportable") for r in paired):
+            failures = [message for r in paired if not (r.get("formal_valid") and r.get("exportable"))
+                        for message in warnings_for(r)]
+            trial["reason"] = "；".join(failures) or "整管几何、途径点或导出硬约束未通过"
+            continue
+        before, after = warnings_for(route), warnings_for(candidate)
+        report = candidate["editor_waypoint_report"]
+        new_ratio = hose_entry(candidate, pipe)["position_s_mm"]/candidate["engineered_length"]
+        candidate["optimization_report"] = {
+            "method": "ordered_whole_route_replan", "stage": label,
+            "attempts": attempts, "elapsed_seconds": perf_counter()-started,
+            "before_length_mm": source.length, "after_length_mm": candidate["engineered_length"],
+            "before_bends": route.get("metal_bend_count", len(physical_bends(route["segments"]))),
+            "after_bends": candidate["metal_bend_count"],
+            "waypoint_max_error_mm": max((row["distance_mm"] for row in report["points"]), default=0.),
+            "before_hose_ratio": ratio, "after_hose_ratio": new_ratio,
+            "warnings_before": before, "warnings_after": after,
+            "all_warnings_before_count": len(before), "all_warnings_after_count": len(after),
+        }
+        return candidate
+    reasons = "；".join(f"{item['stage']}：{item['reason']}" for item in attempts if item.get("reason"))
+    raise ValueError(f"本次网格和工程候选已试完，未找到通过整根硬约束的路线。{reasons}。原路线和草稿保留。")

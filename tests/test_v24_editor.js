@@ -15,7 +15,7 @@ vm.createContext(scope);
 for(const name of ['interaction.js','v24.js'])vm.runInContext(fs.readFileSync(path.join(root,'pipe_ui/static',name),'utf8'),scope,{filename:name});
 vm.runInContext(`
  schedule=()=>{};
- $('influence').value=100;$('waypointTolerance').value=0.1;$('maxDeviation').value=10;bindV24Controls();
+ bindV24Controls();
  commitDrag([3,0,0]);commitDrag([0,5,0]);commitDrag([0,0,7]);
  assert.equal(pending.points.length,1);assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
  const firstId=pending.points[0].id;
@@ -25,8 +25,7 @@ vm.runInContext(`
  assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
  persistEditDraft();pending=null;editUndo=[];$('restoreEditDraft').onclick();
  assert.equal(pending.points[0].id,firstId);assert.deepEqual(Array.from(pending.points[0].point),[153,5,7]);
- const i=previewMarks.indexOf(150);assert(i>=0);assert(Math.hypot(...sub(preview[i],[153,5,7]))<1e-8);
- assert.deepEqual(Array.from(preview[0]),[0,0,0]);assert.deepEqual(Array.from(preview.at(-1)),[600,0,0]);
+ assert.equal(preview,null);assert.deepEqual(Array.from(visibleWaypoints()[0].point),[153,5,7]);
  state.routes[0].route_version='v2';offerDraftRecovery();assert.equal($('draftRecovery').hidden,true);
  console.log('v2.4 XYZ accumulation, multi-point, undo, draft restore and preview checks passed');
 `,scope);
@@ -42,24 +41,23 @@ assert.equal(node('optimizationProgress').textContent,'正在检查第 3 个候�
 scope.updateProgress({status:'done',result:{message:'候选已通过整根校核，请比较预览后接受或放弃'}});
 assert.equal(node('optimizationProgress').textContent,'候选已通过整根校核，请比较预览后接受或放弃');
 scope.updateProgress({status:'error',message:'未找到可行路线'});
-assert.equal(node('optimizationProgress').textContent,'局部优化未完成：未找到可行路线');
+assert.equal(node('optimizationProgress').textContent,'全线重新规划未完成：未找到可行路线');
 scope.busy=false;scope.activeAction=null;scope.updateProgress();
-assert.equal(node('optimizationProgress').textContent,'局部优化未完成：未找到可行路线','idle polling leaves the terminal optimization message intact');
+assert.equal(node('optimizationProgress').textContent,'全线重新规划未完成：未找到可行路线','idle polling leaves the terminal optimization message intact');
 assert.equal(scope.optimizationTerminalMessage({result:{message:'已接受局部优化，并保存路线与成本清单'}}),
   '已接受局部优化，并保存路线与成本清单');
 assert.equal(scope.optimizationTerminalMessage(null,'已取消局部优化'),'优化操作未完成：已取消局部优化');
 assert.match(app,/optimizationProgress"\)\.textContent=optimizationTerminalMessage\(result,errorMessage\)/,
   'job cleanup assigns an explicit final optimization message');
 scope.state.optimization_candidate={report:{before_length_mm:600,after_length_mm:601,before_bends:12,after_bends:4,
-  max_observed_deviation_mm:3,waypoint_max_error_mm:0.08,path_issues_before:8,path_issues_after:0,
-  all_warnings_before_count:3,all_warnings_after_count:1,
-  settings_relaxed:{tolerance_mm:{requested:0.1,effective:0.5}},
+  waypoint_max_error_mm:0.08,before_hose_ratio:.4,after_hose_ratio:.5,stage:'快速少弯搜索',elapsed_seconds:2,
+  all_warnings_after_count:1,
   warnings_after:['缺少铝套尺寸']}};
 scope.renderV24Controls();
-assert.match(node('optimizationSummary').textContent,/路线问题 8→0 项/);
-assert.match(node('optimizationSummary').textContent,/途径点最大误差 0\.08 mm/);
-assert.match(node('optimizationSummary').textContent,/途径点容差 0\.1→0\.5 mm/);
-assert.match(node('optimizationSummary').textContent,/仍有提醒：缺少铝套尺寸/);
+assert.match(node('optimizationSummary').textContent,/快速少弯搜索/);
+assert.match(node('optimizationSummary').textContent,/途径点最大误差 0\.080 mm/);
+assert.match(node('optimizationSummary').textContent,/上限 0\.1 mm/);
+assert.match(node('optimizationSummary').textContent,/1 项提醒：缺少铝套尺寸/);
 vm.runInContext(`
  pending={kind:'batch',points:[{id:'draft',station:150,point:[150,10,0]}],remove_ids:[]};
  let requestArgs=null;job=(name,args)=>{requestArgs={name,args};};

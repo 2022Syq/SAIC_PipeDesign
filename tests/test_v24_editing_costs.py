@@ -7,8 +7,7 @@ import numpy as np
 import pytest
 from test_pipe_ui import straight_pipe, curved_hose_pipe, open_model
 from pipe_config import RunConfig
-from pipe_ui.editing import (apply_waypoints, waypoint_report, optimize_route, bounded_deviation,
-                             edit_settings, _optimization_stages)
+from pipe_ui.editing import (apply_waypoints, waypoint_report, bounded_deviation)
 from pipe_ui.engineering import edit_route, refresh_route, hose_entry
 from pipe_ui.geometry import RouteCurve
 from pipe_ui.costing import build_costs, default_prices, export_xlsx, route_version, validate_prices
@@ -51,65 +50,6 @@ def test_waypoint_tolerance_and_order_are_checked_against_real_arcs():
     assert waypoint_report(route)["valid"]
     route["editor_waypoints"]=[dict(id="a",point=[0,100,0]),dict(id="b",point=[100,0,0])]
     assert not waypoint_report(route)["valid"]
-
-
-def test_waypoint_tolerance_default_and_optimizer_relaxation_stages():
-    assert edit_settings()["tolerance_mm"] == 0.1
-    stages = _optimization_stages(edit_settings(), 600.)
-    assert stages == [
-        {"tolerance_mm": 0.1, "max_deviation_mm": 10., "influence_mm": 200.},
-        {"tolerance_mm": 0.5, "max_deviation_mm": 15., "influence_mm": 400.},
-        {"tolerance_mm": 1., "max_deviation_mm": 25., "influence_mm": 600.},
-        {"tolerance_mm": 2., "max_deviation_mm": 40., "influence_mm": 600.},
-        {"tolerance_mm": 5., "max_deviation_mm": 40., "influence_mm": 600.},
-    ]
-@pytest.mark.parametrize("offset,influence", [(10,100),(3,60)])
-def test_local_optimizer_success_cancel_and_fixed_outside(offset,influence):
-    pipe,route=straight_pipe()
-    model=open_model()
-    changed=edit_route(route,pipe,{"kind":"batch","points":[{"id":"p","station":150,"point":[150,offset,0]}],
-        "settings":{"influence_mm":influence}},model)
-    original=copy.deepcopy(changed)
-    with pytest.raises(ValueError,match="取消"):
-        optimize_route(changed,pipe,model,[changed],RunConfig((pipe,)),{},lambda:True,lambda _:None)
-    assert changed==original
-    result=optimize_route(changed,pipe,model,[changed],RunConfig((pipe,)),{"influence_mm":influence,"tolerance_mm":1},lambda:False,lambda _:None)
-    assert result["formal_valid"] and result["exportable"]
-    assert waypoint_report(result)["valid"]
-    assert result["optimization_report"]["after_bends"] < result["optimization_report"]["before_bends"]
-    report=result["optimization_report"]
-    assert report["requested_settings"]["tolerance_mm"] == 1
-    assert report["effective_settings"]["tolerance_mm"] >= 1
-    assert report["path_issues_after"] <= report["path_issues_before"]
-    assert report["all_warnings_after_count"] <= report["all_warnings_before_count"]
-    assert report["constraint_warnings_after"] == (
-        len(result["constraint_report"]["warnings"])+len(result["constraint_report"]["hard_failures"]))
-    before_curve=RouteCurve(changed["segments"])
-    low,high=result["optimization_report"]["source_intervals_mm"][0]
-    if offset==3:
-        applied_low,applied_high=changed["editor_edit"]["intervals_mm"][0]
-        assert low <= applied_low+1e-6 and high >= applied_high-1e-6
-        assert high-low > applied_high-applied_low+1e-6
-    assert result["segments"][:len(before_curve.clip(0,low))]==before_curve.clip(0,low)
-    assert result["segments"][-len(before_curve.clip(high,before_curve.length)):]==before_curve.clip(high,before_curve.length)
-
-
-def test_optimizer_never_relaxes_environment_hard_conflicts(monkeypatch):
-    import pipe_ui.engineering as engineering
-    pipe,route=straight_pipe()
-    model=open_model()
-    changed=edit_route(route,pipe,{"kind":"batch","points":[
-        {"id":"p","station":150,"point":[150,3,0]}]},model)
-    original=copy.deepcopy(changed)
-    refresh=engineering.refresh_route
-    def conflicting_refresh(*args,**kwargs):
-        candidate=refresh(*args,**kwargs)
-        candidate["hard_conflicts"]=[{"segment_index":0}]
-        return candidate
-    monkeypatch.setattr(engineering,"refresh_route",conflicting_refresh)
-    with pytest.raises(ValueError,match="环境或管间冲突"):
-        optimize_route(changed,pipe,model,[changed],RunConfig((pipe,)),{},lambda:False,lambda _:None)
-    assert changed==original
 
 
 def test_deviation_limit_checks_both_directions():

@@ -194,9 +194,15 @@ def _build_hose_layout_for_route(
     profile = params.get("constraint_profile") or (
         active_constraint_profile(core_spec, pipe_segments=entries, overrides=overrides) if entries else None)
     source_curve = None
+    cancelled = params.get("cancelled", lambda: False)
+    ordered = params.get("ordered_waypoints", [])
+    preferred_ratio = params.get("replan_hose_ratio")
+    preferred_center = length * (preferred_ratio if preferred_ratio is not None else .5)
 
     def build_at(center_s: float | None = None) -> dict:
         nonlocal source_curve
+        if cancelled():
+            raise RuntimeError("已取消全线重新规划")
         configured = [dict(item) for item in entries]
         if center_s is not None and len(configured) == 1:
             item = configured[0]
@@ -290,13 +296,17 @@ def _build_hose_layout_for_route(
                 tangent_tolerance_deg=float(params.get("hard_waypoint_tangent_tolerance_deg", 5.)))
             if not protected["valid"]:
                 failures.append({"rule": "hose_protected_waypoint", "reason": "胶管布局覆盖固定挂点直线区"})
+            if ordered:
+                from pipe_ui.editing import ordered_waypoint_report
+                if not ordered_waypoint_report(final_segments, ordered, .1)["valid"]:
+                    failures.append({"rule": "hose_editor_waypoint", "reason": "胶管成形后途径点超出 0.1 mm 或顺序改变"})
             layout["hard_failures"].extend(failures)
             layout["valid"] = layout["valid"] and not failures
         return layout
 
     if not entries:
         return build_at()
-    initial = build_at()
+    initial = build_at(preferred_center if preferred_ratio is not None else None)
     if (
         not initial.get("enabled")
         or len(entries) != 1
@@ -316,14 +326,16 @@ def _build_hose_layout_for_route(
         return initial
     step = max(5.0, min(10.0, length / 80.0))
     centers = np.arange(half_span, length - half_span + 1e-6, step)
-    centers = np.unique(np.append(centers, length / 2.0))
+    centers = np.unique(np.append(centers, preferred_center))
     candidates = []
     # Include exact boundaries of eligible straight sleeves; a fixed 10 mm grid
     # can miss a short valid placement interval entirely.
     marks = np.r_[0., np.cumsum([engineered_segment_length(s) for s in engineered_segments])]
     centers = np.unique(np.r_[centers, marks+half_span, marks-half_span])
     centers = centers[(centers >= half_span) & (centers <= length-half_span)]
-    for center in sorted(centers, key=lambda c: abs(c-length/2)):
+    for center in sorted(centers, key=lambda c: abs(c-preferred_center)):
+        if abs(center-preferred_center) <= 1e-7:
+            continue
         candidate_layout = build_at(float(center))
         candidates.append((float(center), candidate_layout))
         if candidate_layout.get("valid"):
@@ -342,16 +354,16 @@ def _build_hose_layout_for_route(
         local_margin = float(margin) if margin is not None else float("inf")
         return (int(bool(layout.get("valid"))), -len(layout.get("hard_failures", [])), radius_margin, local_margin)
 
-    best_center, best_layout = max(candidates, key=layout_score)
+    best_center, best_layout = max([(preferred_center, initial), *candidates], key=layout_score)
     rejected = {}
-    for _, tested in [(length/2, initial), *candidates]:
+    for _, tested in [(preferred_center, initial), *candidates]:
         for failure in tested.get("hard_failures", []):
             rule = failure.get("rule", "unknown")
             rejected[rule] = rejected.get(rule, 0)+1
     best_layout["position_search"] = {"positions_tested": len(candidates)+1,
         "rejection_counts": rejected,
         "termination": "accepted" if best_layout.get("valid") else "positions_exhausted"}
-    requested_center = length / 2.0
+    requested_center = preferred_center
     if abs(best_center - requested_center) > 1e-6:
         best_layout.setdefault("warnings", []).append({
             "rule": "hose_position_auto_shifted",
@@ -1615,6 +1627,7 @@ def build_line_arc_route(
     allow_large_turn_after_deg: float = 90.0,
     protected_tangent_directions=None,
     protected_tangent_tolerance_deg: float = 5.0,
+    positional_points=(),
 ):
     guide = _insert_hard_waypoint_bridges(
         guide,
@@ -1622,6 +1635,19 @@ def build_line_arc_route(
         protected_straight_min_mm,
         tangent_directions=protected_tangent_directions,
     )
+    # Pass through the point on a tangent-continuous line. Its direction is
+    # derived from the guide; it carries no hanger length or clamp constraint.
+    for point in positional_points:
+        index = int(np.argmin(np.linalg.norm(guide - point, axis=1)))
+        if index in (0, len(guide)-1) or dist(guide[index], point) > 1e-6:
+            continue
+        left, right = guide[index-1], guide[index+1]
+        incoming, outgoing = norm(point-left), norm(right-point)
+        direction = norm(incoming + outgoing)
+        if np.linalg.norm(direction) < 1e-9 or np.linalg.norm(incoming-outgoing) < 1e-8:
+            continue
+        half = min(max(radius, 2*minimum_straight_mm), .45 * min(dist(left, point), dist(right, point)))
+        guide = np.vstack([guide[:index], point-direction*half, point+direction*half, guide[index+1:]])
     segments = []
     sampled = [guide[0]]
     current = guide[0]
@@ -2045,6 +2071,12 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         for point in params.get("hard_waypoints", source_route.get("hard_waypoints", []))
     ]
     hard_names = list(params.get("hard_waypoint_names", source_route.get("hard_waypoint_names", [])))
+    ordered = params.get("ordered_waypoints", [])
+    editor_points = [np.asarray(p["point"], dtype=float) for p in ordered if p["source"] == "editor"]
+    required_points = [np.asarray(p["point"], dtype=float) for p in ordered] if ordered else hard_points
+    cancelled = params.get("cancelled", lambda: False)
+    if ordered:
+        from pipe_ui.editing import ordered_waypoint_report
     constraint_profile = params.get("constraint_profile") or active_constraint_profile()
     collision_sample_step = float(params.get("collision_sample_step_mm", 8.0))
     if not math.isfinite(collision_sample_step) or not 2.0 <= collision_sample_step <= 8.0:
@@ -2115,7 +2147,11 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     max_turn_count = max(1, int(params["max_turn_count"]))
     collision_model = params.get("collision_model")
     allow_soft = bool(source_route.get("allow_soft", False))
-    if protected:
+    if ordered:
+        # Search already simplified each leg without crossing a required point.
+        # Simplifying the entire guide here could undo a necessary detour.
+        control = guide.copy()
+    elif protected:
         start = guide[0]
         goal = guide[-1]
         # main2 already builds a protected endpoint chain:
@@ -2159,7 +2195,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     control = merge_small_turns(
         control,
         float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)),
-        preserve_points=hard_points,
+        preserve_points=required_points,
     )
     control_before_s_bend = control.copy()
 
@@ -2177,14 +2213,14 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     fallback_control = merge_small_turns(
         remove_close_points(guide, 1e-6),
         float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)),
-        preserve_points=hard_points,
+        preserve_points=required_points,
     )
     if hard_points:
         fallback_control = preserve_hard_waypoints(fallback_control, guide, hard_points)
     if len(fallback_control) <= max_turn_count + 2 and not np.array_equal(control_options[0], fallback_control):
         control_options.append(fallback_control)
     control_options = [
-        adjust_endpoint_small_turns(option, float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
+        option if ordered else adjust_endpoint_small_turns(option, float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
         for option in control_options
     ]
 
@@ -2215,13 +2251,15 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
             radius_values = adaptive
         radius_candidates.extend(float(value) for value in radius_values)
         for radius in radius_values:
+            if cancelled():
+                raise RuntimeError("已取消全线重新规划")
             radius_search.append(float(radius))
             transition_controls = _endpoint_transition_variants(
                 control_candidate,
                 radius,
                 route_start_dir - route_start,
                 route_goal_dir - route_goal,
-                hard_points,
+                required_points,
                 float(params.get("fillet_min_straight_mm", 5.0)),
                 repair_large_turns=repair_large_turns,
                 maximum_turn_deg=constraint_profile["bend_angle_maximum"],
@@ -2250,6 +2288,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                         protected_tangent_tolerance_deg=float(
                             params.get("hard_waypoint_tangent_tolerance_deg", 5.0)
                         ),
+                        positional_points=editor_points,
                     )
                 except UniformBendRadiusError:
                     # A corner that cannot fit this one radius invalidates the
@@ -2257,6 +2296,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     # endpoint-transition variant; never mix radii.
                     continue
                 if not candidate["corner_angle_valid"] or not candidate["protected_waypoint_geometry"]["valid"]:
+                    continue
+                if ordered and not ordered_waypoint_report(candidate["segments"], ordered, .1)["valid"]:
+                    rejection_counts["editor_waypoint"] = rejection_counts.get("editor_waypoint", 0) + 1
                     continue
                 collision_report = (
                     joint_validate_path(
@@ -2274,6 +2316,10 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     route_start_dir - route_start,
                     route_goal_dir - route_goal,
                 )
+                if ordered and (not clearance_ok or not geometry_report["valid"]):
+                    reason = "environment_or_pipe_clearance" if not clearance_ok else "geometry_continuity"
+                    rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+                    continue
                 hose_layout = _build_hose_layout_for_route(
                     candidate["sampled_path"],
                     constraint_profile.get("pipe_segments", []),
@@ -2598,13 +2644,15 @@ def make_engineering_params(pipe=None, collision_model=None) -> dict:
     }
 
 
-def engineer_pipe_route(source_route: dict, pipe, color: str, collision_model=None) -> dict:
+def engineer_pipe_route(source_route: dict, pipe, color: str, collision_model=None, *, replan=None) -> dict:
     """Engineer one route with a multi-pipe instance's endpoints and radius."""
     pipe_id = pipe.get("pipe_id") if isinstance(pipe, dict) else getattr(pipe, "pipe_id", "pipe")
     source = dict(source_route)
     source_name = str(source_route.get("name", "route"))
     source["name"] = source_name if source_name.startswith(f"{pipe_id}_") else f"{pipe_id}_{source_name}"
     params = make_engineering_params(pipe, collision_model=collision_model)
+    if replan is not None:
+        params.update(replan)
     result = engineer_route(source, color, params)
     result["pipe_id"] = str(pipe_id)
     return result

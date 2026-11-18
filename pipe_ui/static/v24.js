@@ -1,14 +1,9 @@
 "use strict";
-let editUndo=[], previewMarks=null, priceDraft=null, lastEditPipe=null;
-function readEditSettings(){
-  const settings={tolerance_mm:Number($("waypointTolerance").value),influence_mm:Number($("influence").value),max_deviation_mm:Number($("maxDeviation").value)};
-  if(Object.values(settings).some(v=>!Number.isFinite(v)||v<=0)||settings.influence_mm<30||settings.influence_mm>2000)throw Error("请输入有效的编辑参数，影响范围为 30–2000 mm");
-  return settings;
-}
+let editUndo=[], priceDraft=null, lastEditPipe=null;
 function draftKey(){const r=state.routes[selected];return r&&!state.legacy_readonly?`pipe-v3:${r.pipe_id}:${r.route_version}`:null;}
 function clearEditStorage(){const key=draftKey();if(key)localStorage.removeItem(key);}
 function persistEditDraft(){
-  try{const key=draftKey();if(key&&pending)localStorage.setItem(key,JSON.stringify({pending,undo:editUndo,settings:readEditSettings()}));}
+  try{const key=draftKey();if(key&&pending)localStorage.setItem(key,JSON.stringify({pending,undo:editUndo}));}
   catch(error){setStatus("草稿暂存失败："+error.message,"error");}
 }
 function offerDraftRecovery(){const key=draftKey();$("draftRecovery").hidden=!!pending||!key||!localStorage.getItem(key);}
@@ -26,47 +21,12 @@ function commitDrag(delta){
   const draft=pending?.kind==="batch"?structuredClone(pending):{kind:"batch",points:[],remove_ids:[]};
   draft.points=draft.points.filter(p=>p.id!==id);
   draft.points.push({id,station:picked.station,point:target});
-  draft.remove_ids=draft.remove_ids.filter(key=>key!==id);draft.settings=readEditSettings();
+  draft.remove_ids=draft.remove_ids.filter(key=>key!==id);
   pending=draft;picked.waypointId=id;updateBatchPreview();
 }
-function previewKernel(s,center,low,high){if(s<=low||s>=high)return 0;const t=Math.abs(s-center)/(s<=center?center-low:high-center);return 1-10*t**3+15*t**4-6*t**5;}
-function solveOffsets(matrix, offsets){
-  const a=matrix.map((row,i)=>[...row,...offsets[i]]),n=a.length;
-  for(let i=0;i<n;i++){
-    let pivot=i;for(let j=i+1;j<n;j++)if(Math.abs(a[j][i])>Math.abs(a[pivot][i]))pivot=j;
-    [a[i],a[pivot]]=[a[pivot],a[i]];
-    if(Math.abs(a[i][i])<1e-9)throw Error("途径点过密，请移动已有点");
-    const divisor=a[i][i];for(let k=i;k<n+3;k++)a[i][k]/=divisor;
-    for(let j=0;j<n;j++)if(j!==i){const f=a[j][i];for(let k=i;k<n+3;k++)a[j][k]-=f*a[i][k];}
-  }return a.map(row=>row.slice(n));
-}
-function updateBatchPreview(delta=null){
-  const route=state.routes[selected];if(!route)return;
+function updateBatchPreview(){
   if(pending?.kind==="hose")return;
-  const settings=readEditSettings(), removed=pending?.remove_ids||[];
-  const map=new Map((route.editor_waypoints||[]).filter(p=>!removed.includes(p.id)).map(p=>[p.id,{...p}]));
-  const active=new Set((pending?.points||[]).map(p=>p.id));
-  for(const p of pending?.points||[])map.set(p.id,p);
-  if(delta&&picked){const id=picked.waypointId||"gesture";active.add(id);map.set(id,{id,station:picked.station,point:add(draftPoint(picked),delta)});}
-  if(!pending&&!delta){preview=null;previewComponents=null;previewMarks=null;return;}
-  const bounds=p=>{
-    let low=Math.max(route.editLimits[0],p.station-settings.influence_mm),high=Math.min(route.editLimits[1],p.station+settings.influence_mm);
-    for(const[a,b]of route.fixedIntervals||[]){if(p.station>=a&&p.station<=b)throw Error("挂点保护区不可拖动");if(b<p.station)low=Math.max(low,b);if(a>p.station)high=Math.min(high,a);}
-    if(p.station-low<=5||high-p.station<=5)throw Error("选点过于靠近固定区域");
-    return {...p,low,high,offset:sub(p.point,at(route.path,p.station))};
-  };
-  const changed=[...map.values()].filter(p=>active.has(p.id)).map(bounds),regions=[];
-  for(const p of [...changed].sort((a,b)=>a.low-b.low)){const last=regions.at(-1);if(last&&p.low<=last[1])last[1]=Math.max(last[1],p.high);else regions.push([p.low,p.high]);}
-  const points=[...changed];
-  for(const p of map.values())if(!active.has(p.id)){const region=regions.find(([a,b])=>a<p.station&&p.station<b);if(region){const q=bounds(p);q.low=Math.max(q.low,region[0]);q.high=Math.min(q.high,region[1]);points.push(q);}}
-  if(!points.length){preview=null;previewComponents=null;return;}
-  const weights=solveOffsets(points.map(p=>points.map(q=>previewKernel(p.station,q.station,q.low,q.high))),points.map(p=>p.offset));
-  const marks=[...route.stations,...points.flatMap(p=>[p.low,p.station,p.high])];
-  for(const p of points)for(let s=p.low;s<p.high;s+=8)marks.push(s);
-  previewMarks=[...new Set(marks)].sort((a,b)=>a-b);
-  preview=previewMarks.map(s=>points.reduce((point,p,i)=>add(point,mul(weights[i],previewKernel(s,p.station,p.low,p.high))),at(route.path,s)));
-  const cut=(a,b)=>[at(preview,a,previewMarks),...preview.filter((p,i)=>previewMarks[i]>a&&previewMarks[i]<b),at(preview,b,previewMarks)];
-  previewComponents=route.components.map(c=>({...c,path:cut(c.start_s,c.end_s)}));
+  preview=null;previewComponents=null;
 }
 function visibleWaypoints(){
   const map=new Map((state.routes[selected]?.editor_waypoints||[]).map(p=>[p.id,p]));
@@ -86,24 +46,21 @@ function renderWaypointList(){
   });
 }
 function candidateComponents(index){const c=state.optimization_candidate;return c&&$("showCandidate").checked&&c.route.pipe_id===state.routes[index].pipe_id?c.route.components:null;}
-function optimizationDraft(){return pending?.kind==="batch"?{...pending,settings:readEditSettings()}:null;}
+function optimizationDraft(){return pending?.kind==="batch"?pending:null;}
 function candidateMatchesDraft(){try{const edit=state.optimization_candidate?.source_edit;return edit?JSON.stringify(edit)===JSON.stringify(optimizationDraft()):!pending;}catch{return false;}}
 function renderV24Controls(){
   const route=state.routes[selected],key=route?route.pipe_id+":"+route.route_version:"";
-  if(key!==lastEditPipe&&!pending){lastEditPipe=key;const options=route?.edit_settings||{};$("influence").value=options.influence_mm||200;$("waypointTolerance").value=options.tolerance_mm||0.1;$("maxDeviation").value=options.max_deviation_mm||10;offerDraftRecovery();}
+  if(key!==lastEditPipe&&!pending){lastEditPipe=key;offerDraftRecovery();}
   $("undoEdit").disabled=busy||!editUndo.length;
-  for(const id of ["waypointTolerance","maxDeviation","resetEditSettings"])$(id).disabled=busy;
   $("optimizationPanel").hidden=state.stage!=="edit"||!!state.legacy_readonly;
-  $("optimizeRoute").disabled=busy||!!state.legacy_readonly||(!!pending&&pending.kind!=="batch")||!(route?.editor_waypoints?.length||pending?.points?.length);
+  $("optimizeRoute").disabled=busy||!!state.legacy_readonly||!!state.environment_dirty||(!!pending&&pending.kind!=="batch")||!(route?.editor_waypoints?.length||pending?.points?.length);
   $("cancelOptimization").hidden=!(busy&&activeAction==="optimize");
   $("optimizationCandidate").hidden=!state.optimization_candidate;
   $("acceptOptimization").disabled=busy||!candidateMatchesDraft();$("discardOptimization").disabled=busy;
   const report=state.optimization_candidate?.report;
   if(report){
-    const names={tolerance_mm:"途径点容差",max_deviation_mm:"额外偏移",influence_mm:"影响范围"};
-    const relaxed=Object.entries(report.settings_relaxed||{}).map(([key,value])=>`${names[key]} ${Number(value.requested.toFixed(2))}→${Number(value.effective.toFixed(2))} mm`);
-    const warningItems=report.warnings_after||[],warnings=warningItems.slice(0,3).join("；"),more=warningItems.length>3?`；另有 ${warningItems.length-3} 项`:"";
-    $("optimizationSummary").textContent=`原路线 ${report.before_length_mm.toFixed(1)} mm / ${report.before_bends} 弯 → 候选 ${report.after_length_mm.toFixed(1)} mm / ${report.after_bends} 弯；途径点最大误差 ${report.waypoint_max_error_mm.toFixed(2)} mm，最大实测偏移 ${report.max_observed_deviation_mm.toFixed(2)} mm；路线问题 ${report.path_issues_before}→${report.path_issues_after} 项，全部提示 ${report.all_warnings_before_count}→${report.all_warnings_after_count} 项；${relaxed.length?`已放宽${relaxed.join("、")}；`:"未放宽参数；"}${warnings?`仍有提醒：${warnings}${more}`:"当前校核无剩余提醒"}`;
+    const warnings=(report.warnings_after||[]).slice(0,3).join("；");
+    $("optimizationSummary").textContent=`原路线 ${report.before_length_mm.toFixed(1)} mm / ${report.before_bends} 弯 → 候选 ${report.after_length_mm.toFixed(1)} mm / ${report.after_bends} 弯；途径点最大误差 ${report.waypoint_max_error_mm.toFixed(3)} mm（上限 0.1 mm）；胶管中心沿线比例 ${(report.before_hose_ratio*100).toFixed(1)}% → ${(report.after_hose_ratio*100).toFixed(1)}%；${report.stage}，用时 ${report.elapsed_seconds.toFixed(1)} 秒；${report.all_warnings_after_count} 项提醒${warnings?"："+warnings:""}`;
   }
   $("costPreview").disabled=busy;$("downloadCosts").disabled=busy||!state.routes.length||!!pending;
   renderWaypointList();
@@ -127,11 +84,9 @@ function renderQuantityEditor(){
 }
 function bindV24Controls(){
   $("undoEdit").onclick=()=>{if(!editUndo.length)return;pending=editUndo.pop();picked=null;updateBatchPreview();clearEditStorage();persistEditDraft();renderControls();schedule();};
-  for(const id of ["influence","waypointTolerance","maxDeviation"])$(id).addEventListener("change",()=>{try{updateBatchPreview();persistEditDraft();schedule();}catch(error){setStatus(error.message,"error");}});
-  $("resetEditSettings").onclick=()=>{$("influence").value=200;$("waypointTolerance").value=0.1;$("maxDeviation").value=10;updateBatchPreview();persistEditDraft();schedule();};
-  $("restoreEditDraft").onclick=()=>{try{const data=JSON.parse(localStorage.getItem(draftKey()));pending=data.pending;editUndo=data.undo||[];$("influence").value=data.settings.influence_mm;$("waypointTolerance").value=data.settings.tolerance_mm;$("maxDeviation").value=data.settings.max_deviation_mm;updateBatchPreview();$("draftRecovery").hidden=true;renderControls();schedule();}catch(error){setStatus("草稿恢复失败："+error.message,"error");}};
+  $("restoreEditDraft").onclick=()=>{try{const data=JSON.parse(localStorage.getItem(draftKey()));pending=data.pending;editUndo=data.undo||[];updateBatchPreview();$("draftRecovery").hidden=true;renderControls();schedule();}catch(error){setStatus("草稿恢复失败："+error.message,"error");}};
   $("dropEditDraft").onclick=()=>{clearEditStorage();offerDraftRecovery();};
-  $("optimizeRoute").onclick=()=>{try{job("optimize",{pipe_id:state.routes[selected].pipe_id,settings:readEditSettings(),edit:optimizationDraft()},"正在局部优化，原路线保持，可随时取消…");}catch(error){setStatus(error.message,"error");}};
+  $("optimizeRoute").onclick=()=>{try{job("optimize",{pipe_id:state.routes[selected].pipe_id,edit:optimizationDraft()},"正在全线重新规划，原路线保持，可随时取消…");}catch(error){setStatus(error.message,"error");}};
   $("cancelOptimization").onclick=()=>request("/api/cancel_optimization",{}).catch(error=>setStatus(error.message,"error"));
   $("showCandidate").onchange=schedule;
   $("acceptOptimization").onclick=()=>job("accept_optimization",{edit:optimizationDraft()});$("discardOptimization").onclick=()=>job("discard_optimization");

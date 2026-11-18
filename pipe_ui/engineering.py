@@ -285,8 +285,18 @@ def refresh_route(route, pipe, entry, model=None):
                                   and model is not None and not result.get("hard_conflicts"))
     from .editing import waypoint_report
     result["editor_waypoint_report"] = waypoint_report(result)
-    for point, check in zip(result.get("editor_waypoints", []), result["editor_waypoint_report"]["points"]):
-        point["station"] = check["station"]
+    if "ordered_waypoints" in result:
+        pairs = zip(result["ordered_waypoints"], result["editor_waypoint_report"]["points"])
+        editor_stations = {}
+        for point, check in pairs:
+            point["station"] = check["station"]
+            if point["source"] == "editor":
+                editor_stations[point["id"]] = check["station"]
+        for point in result.get("editor_waypoints", []):
+            point["station"] = editor_stations[point["id"]]
+    else:
+        for point, check in zip(result.get("editor_waypoints", []), result["editor_waypoint_report"]["points"]):
+            point["station"] = check["station"]
     result["formal_valid"] = result["formal_valid"] and result["editor_waypoint_report"]["valid"]
     result["exportable"] = ui_exportable(result)
     result["ui_export_policy"] = "constraint_warnings_allowed"

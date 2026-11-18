@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from pipe_config import PipeInstance, RunConfig
+from multi_pipeline import planning_space_cache_key
 from pipe_ui import app as app_module
 from pipe_ui.app import Workbench, read_json, write_json
 from pipe_ui.costing import build_costs, default_prices, route_version
@@ -49,6 +50,14 @@ def bench(tmp_path, monkeypatch):
     app.environment_rules_path = tmp_path / "environment.json"
     monkeypatch.setattr(app_module, "OUTPUT", tmp_path / "outputs")
     return app
+
+
+def sign_space(bench):
+    path = bench.model_dir.parent / "planning_space.json"
+    bench.space_path = str(path)
+    write_json(path, {"ranges": {"x": [-200, 800], "y": [-500, 500], "z": [-500, 500]}})
+    write_json(path.with_name("planning_space.cache.json"), {"cache_key": planning_space_cache_key(
+        bench.model_dir, bench.config.pipes, component_rules=bench._environment_rules())})
 
 
 def test_legacy_open_does_not_reconstruct_or_modify_original(bench, tmp_path, monkeypatch):
@@ -100,7 +109,9 @@ def test_edit_save_failure_restores_live_route_and_saved_pointer(bench, monkeypa
 
 def test_optimization_accept_recomputes_candidate_and_preserves_it_on_failure(bench, monkeypatch):
     original = copy.deepcopy(bench.routes)
-    candidate = {**copy.deepcopy(original[0]), "optimization_source_version": route_version(original[0])}
+    sign_space(bench)
+    candidate = {**copy.deepcopy(original[0]), "optimization_source_version": route_version(original[0]),
+                 "optimization_space_key": list(bench._replan_space_key())}
     bench.optimization_candidate = candidate
     called = []
     def reject_actual_geometry(route, *args):
@@ -163,29 +174,59 @@ def test_legacy_cost_report_does_not_claim_v3_radius_validation(bench):
     assert material["radius_rule"] == "旧规则，未做 v3 复核"
 
 
-def test_pending_draft_can_optimize_before_formal_apply_and_accept_atomically(bench):
+def test_replan_draft_acceptance_cache_invalidation_and_reopen(bench):
     from test_pipe_ui import straight_pipe, open_model
-    model = open_model()
+    from main2 import DualSectionModel
+    from shapely.geometry import box
+    model = DualSectionModel(
+        [{"axis": "x", "value": float(x), "polys": [box(-500, -500, 500, 500)], "raw": {}}
+         for x in range(-200, 801, 20)],
+        [{"axis": "y", "value": float(y), "polys": [box(-200, -500, 800, 500)], "raw": {}}
+         for y in range(-500, 501, 20)],
+    )
     pipe, route = straight_pipe(model=model)
     bench.config = RunConfig((pipe,))
     bench.routes = [route]
     bench.endpoint_draft = from_config(bench.config)
     bench.models_by_pipe = {pipe.pipe_id: model}
+    sign_space(bench)
     original = copy.deepcopy(bench.routes)
-    draft = {"kind": "batch", "points": [{"id": "draft", "station": 150., "point": [150.,10.,0.]}],
-             "settings": {"influence_mm": 100.}}
-    # This draft's immediate biarc fit fails metal constraints. It must still
-    # reach optimization without becoming the current formal route first.
-    with pytest.raises(ValueError, match="完整硬约束"):
-        bench.do_edit({"pipe_id": pipe.pipe_id, "edit": draft})
-    bench.do_optimize({"pipe_id": pipe.pipe_id, "edit": draft,
-                       "settings": {"influence_mm": 100., "tolerance_mm": 1.}})
+    draft = {"kind": "batch", "points": [
+        {"id": "draft", "station": 150., "point": [150.,55.,0.]},
+    ]}
+    action = {"pipe_id": pipe.pipe_id, "edit": draft}
+    bench.cancel_optimization.set()
+    with pytest.raises(ValueError, match="取消"):
+        bench.do_optimize(action)
+    bench.cancel_optimization.clear()
+    assert bench.routes == original and bench.optimization_candidate is None
+
+    bench._replan_space = (tuple(bench._replan_space_key()[1:]), {"ranges": {"z": [-500, 500]}})
+    bench.do_optimize(action)
     assert bench.routes == original
-    assert bench.optimization_candidate["formal_valid"]
-    assert bench.optimization_candidate["optimization_source_version"] == route_version(original[0])
+    candidate = bench.optimization_candidate
+    assert candidate["formal_valid"] and candidate["exportable"]
+    assert candidate["optimization_report"]["environment_cache_reused"]
+    assert candidate["editor_waypoint_report"]["tolerance_mm"] == .1
+    assert candidate["optimization_source_version"] == route_version(original[0])
     with pytest.raises(ValueError, match="草稿已改变"):
         bench.do_accept_optimization({"edit": {**draft, "points": []}})
+
+    replacement = bench.model_dir / "replaced.stl"
+    replacement.write_text("environment was modified", encoding="utf-8")
+    with pytest.raises(ValueError, match="变更"):
+        bench.do_accept_optimization({"edit": draft})
+    replacement.unlink()
     assert bench.routes == original
+
     bench.do_accept_optimization({"edit": draft})
     assert bench.routes != original and bench.routes[0]["formal_valid"]
     assert bench.optimization_candidate is None
+    saved = read_json(bench.result_project)["routes"][0]
+    assert [p["id"] for p in saved["editor_waypoints"]] == ["draft"]
+    from pipe_ui.editing import waypoint_report
+    assert waypoint_report(saved)["valid"]
+    assert saved["editor_waypoint_report"]["points"][0]["distance_mm"] <= .1
+    bench._load_collision_models = lambda *args: {pipe.pipe_id: model}
+    bench.do_open_project({"path": bench.result_project})
+    assert bench.routes[0]["formal_valid"] and waypoint_report(bench.routes[0])["valid"]

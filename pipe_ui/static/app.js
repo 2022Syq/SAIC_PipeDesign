@@ -20,9 +20,9 @@ function specsChanged(){return state.pipes.some(p=>serverSpecs[p.pipe_id]!==p.sp
 function updateProgress(jobInfo=currentJob){
   currentJob=jobInfo;
   if(busy&&activeAction==="optimize"){
-    const message=jobInfo?.status==="done"?jobInfo.result?.message||"局部候选已完成整根校核":
-      jobInfo?.status==="error"?`局部优化未完成：${jobInfo.message||"请查看状态提示"}`:
-      jobInfo?.progress?.message||"正在生成局部候选…";
+    const message=jobInfo?.status==="done"?jobInfo.result?.message||"新路线已完成整管校核":
+      jobInfo?.status==="error"?`全线重新规划未完成：${jobInfo.message||"请查看状态提示"}`:
+      jobInfo?.progress?.message||"正在重新规划整根管路…";
     $("optimizationProgress").textContent=message;return;
   }
   if(!busy||activeAction!=="plan")return;
@@ -33,7 +33,7 @@ function updateProgress(jobInfo=currentJob){
   if($("planningProgress").textContent!==message)$("planningProgress").textContent=message;
 }
 function optimizationTerminalMessage(result,errorMessage=""){
-  return errorMessage?`优化操作未完成：${errorMessage}`:result?.result?.message||"局部优化操作已完成";
+  return errorMessage?`优化操作未完成：${errorMessage}`:result?.result?.message||"重新规划操作已完成";
 }
 setInterval(()=>updateProgress(),1000);
 try {modelView=new ModelViewport($("modelScene"));}
@@ -134,9 +134,8 @@ function renderControls(){
   $("editTarget").textContent=target?`编辑对象：${target}`:"请点击选择编辑管路";
   $("applyEdit").textContent=target?`应用到 ${target}`:"应用微调";
   $("exportState").hidden=!editing;
-  $("exportState").textContent=legacy?"当前几何按旧规则保存。转换会单独保存 v3 工程，并按新的胶管、壁厚和环境约束重新校核。":pending?"预览尚未应用，请先应用或取消":state.routes.some(r=>!r.exportable)?"存在不可导出的几何，请查看检查结果":state.routes.some(r=>r.warnings.length)?"可导出 · 存在约束提醒 / 未判定项":"可导出 · 结果已保存";
-  $("applyEdit").disabled=busy||!pending||legacy;$("discardEdit").disabled=busy||!pending;
-  $("influence").disabled=busy;
+  $("exportState").textContent=legacy?"当前几何按旧规则保存。转换会单独保存 v3 工程，并按新的胶管、壁厚和环境约束重新校核。":pending?"编辑草稿尚未应用，请先接受候选或取消":state.routes.some(r=>!r.exportable)?"存在不可导出的几何，请查看检查结果":state.routes.some(r=>r.warnings.length)?"可导出 · 存在约束提醒 / 未判定项":"可导出 · 结果已保存";
+  $("applyEdit").hidden=pending?.kind==="batch";$("applyEdit").disabled=busy||!pending||legacy||pending.kind==="batch";$("discardEdit").disabled=busy||!pending;
   renderV24Controls();
   document.querySelectorAll(".pipe-card select").forEach(node=>node.disabled=busy);
   $("showFolder").hidden=!state.saved;$("showFolder").disabled=busy;
@@ -407,8 +406,8 @@ function pick(x,y,onlyIndex=null){
   let best=null;
   state.routes.forEach((route,index)=>{
     if(onlyIndex!==null&&onlyIndex!==index)return;
-    const path=index===selected&&pending?.kind==="batch"&&preview?preview:route.path;
-    const st=path===preview&&previewMarks?previewMarks:(route.stations?.length===route.path.length?route.stations:stations(route.path));
+    const path=route.path;
+    const st=route.stations?.length===route.path.length?route.stations:stations(route.path);
     for(let i=1;i<path.length;i++){
       const a=project(path[i-1]),b=project(path[i]),d=[b[0]-a[0],b[1]-a[1]],dd=dot(d,d);
       const t=dd?Math.max(0,Math.min(1,dot([x-a[0],y-a[1]],d)/dd)):0;
@@ -451,8 +450,8 @@ canvas.addEventListener("pointermove",event=>{
   if(gesture.kind==="orbit"){orbitBy(x-gesture.last[0],y-gesture.last[1]);gesture.last=[x,y];}
   else if(gesture.kind==="pan")pan=[gesture.pan[0]+dx,gesture.pan[1]+dy];
   else if(gesture.kind==="edit"){
-    try{gesture.delta=dragDelta(dx,dy,gesture.axis);updateBatchPreview(gesture.delta);
-      $("pickInfo").textContent=`${gesture.axis} 方向移动 ${norm(gesture.delta).toFixed(1)} mm · 拖动预览`;}
+    try{gesture.delta=dragDelta(dx,dy,gesture.axis);
+      $("pickInfo").textContent=`${gesture.axis} 方向移动 ${norm(gesture.delta).toFixed(1)} mm · 途径点预览`;}
     catch(error){gesture.delta=[0,0,0];preview=null;previewComponents=null;setStatus(error.message,"error");}
   }else if(gesture.kind==="hose"){
     const route=state.routes[selected],hit=pick(x,y,selected);if(hit){
@@ -478,7 +477,7 @@ canvas.addEventListener("pointerup",event=>{
       $("pickInfo").hidden=false;$("pickInfo").textContent=mode==="route"?`${state.routes[selected].pipe_id} · 拖动 X / Y / Z 轴调整路径`:`${state.routes[selected].pipe_id} · 拖动胶管两端改长度，拖动中部滑动`;}
     else{picked=null;$("pickInfo").hidden=true;}
   }
-  if(pending){persistEditDraft();setStatus("本轮编辑已暂存，可继续拖动 XYZ 或选择同一管上的其他点，完成后统一应用");}
+  if(pending){persistEditDraft();setStatus("本轮编辑已暂存，可继续拖动 XYZ 或选择同一管上的其他点，完成后重新规划整根管路");}
   renderControls();renderParameters();schedule();
 });
 function cancelGesture(){gesture=null;preview=null;previewComponents=null;clearEditStorage();editUndo=[];pending=null;$("pickInfo").hidden=!picked;renderControls();renderParameters();schedule();}
@@ -486,7 +485,7 @@ canvas.addEventListener("pointercancel",()=>{gesture=null;updateBatchPreview();s
 document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!busy)cancelGesture();});
 canvas.addEventListener("wheel",event=>{event.preventDefault();const[x,y]=position(event),factor=Math.exp(-event.deltaY*.001);pan=[x-width/2-(x-width/2-pan[0])*factor,y-height/2-(y-height/2-pan[1])*factor];scale=Math.max(.005,Math.min(50,scale*factor));schedule();},{passive:false});
 $("discardEdit").onclick=()=>{cancelGesture();setStatus("已取消本次预览");};
-$("applyEdit").onclick=()=>job("edit",{pipe_id:state.routes[selected].pipe_id,edit:pending?.kind==="batch"?{...pending,settings:readEditSettings()}:pending},"正在应用微调并检查约束…");
+$("applyEdit").onclick=()=>job("edit",{pipe_id:state.routes[selected].pipe_id,edit:pending},"正在应用微调并检查约束…");
 $("plan").onclick=()=>job("plan",{draft:endpointCapture(),specs:Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec])),parameters:Object.fromEntries(state.pipes.map(p=>[p.pipe_id,{...(p.edits||{})}]))},"正在生成规划，请等待最终工程路线…");
 $("convertV3").onclick=()=>job("convert_v3",{},"正在转换并复核 v3，完成后另存工程…");
 $("exportCatia").onclick=()=>job("export",{},"正在生成 CATPart，请保持 CATIA 可用…");
@@ -521,9 +520,8 @@ $("readCatia").onclick=async()=>{const result=await job("catia_sources",{},"正�
 $("sourceConfirm").onclick=()=>{const sources=[...$("sourceList").querySelectorAll("input:checked")].map(input=>sourceChoices[Number(input.value)]);$("sourceDialog").close();job("import_catia",{sources},"正在读取管路起终点与固定约束…");};
 $("sourceCancel").onclick=()=>$("sourceDialog").close();
 $("hangerDemo").onclick=()=>$("demoDialog").showModal();$("demoClose").onclick=()=>$("demoDialog").close();
-for(const name of ["route","hose"]){$(name+"Mode").onclick=()=>{mode=name;picked=null;$("routeMode").classList.toggle("active",name==="route");$("hoseMode").classList.toggle("active",name==="hose");$("influenceLabel").hidden=name==="hose";$("pickInfo").hidden=true;
+for(const name of ["route","hose"]){$(name+"Mode").onclick=()=>{mode=name;picked=null;$("routeMode").classList.toggle("active",name==="route");$("hoseMode").classList.toggle("active",name==="hose");$("pickInfo").hidden=true;
   $("editHint").textContent=name==="route"?"点击管路选点，再拖动 X、Y、Z 轴。起终点、接口方向和挂点固定。":"点击选择一根管。拖动胶管端部改变长度，拖动中部沿管滑动；铝套长度固定并跟随。";renderControls();schedule();};}
-$("influence").oninput=()=>$("influenceValue").textContent=$("influence").value+" mm（默认 200）";
 $("fit").onclick=fitView;for(const view of ["iso","xy","xz","yz"])$(view).onclick=()=>{setView(view);fitView();};
 
 async function refreshModels(){

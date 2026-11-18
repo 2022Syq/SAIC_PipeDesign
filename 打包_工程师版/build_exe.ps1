@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布_v3.1"
+    [string]$PublishFolder = "发布_v3.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,7 +68,7 @@ Copy-Item -LiteralPath (Join-Path $projectRoot "pipe_ui\static") -Destination (J
 
 # v3.1 ships the finalized small case as one complete, unchanged directory.
 # SkipCadData only skips the older base dataset; it does not omit this case.
-if ($PublishFolder -eq "发布_v3.1") {
+if ($PublishFolder -in @("发布_v3.1", "发布_v3.2")) {
     $caseSource = Join-Path $projectRoot "model\v3.1_九球案例"
     if (Test-Path -LiteralPath $caseSource -PathType Container) {
         $caseModelRoot = Join-Path $publishApp "model"
@@ -112,7 +112,7 @@ foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_�
         Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force
     }
 }
-foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md")) {
+foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md", "v3.2_决策与实施规划.md")) {
     Copy-Item -LiteralPath (Join-Path $projectRoot ("doc\" + $recordName)) -Destination $publishApp -Force
 }
 

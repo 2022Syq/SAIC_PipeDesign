@@ -31,7 +31,7 @@ from .models import ModelStore
 from .environment import parts_in, write_manifest, copy_inputs, input_signature, validate_rule
 from .endpoint_drafts import from_config, validate_draft, build_config, merge_candidates
 from .costing import default_prices, validate_prices, build_costs, route_version, export_xlsx
-from .editing import optimize_route, waypoint_report
+from .editing import replan_route
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
@@ -722,12 +722,34 @@ class Workbench:
             return {}
         from main2 import DualSectionModel, section_polygons
         space = read_json(space_path)
+        space_file = Path(space_path).resolve()
+        space_stat = space_file.stat()
+        self._replan_space = None if space.get("meta", {}).get("is_checkpoint") else (
+            (str(space_file), space_stat.st_size, space_stat.st_mtime_ns),
+            {"ranges": space["ranges"]},
+        )
         # Same sectional acceptance model as the planner. These are sampled
         # checks, never presented as a full native-CAD collision proof.
         sections = (section_polygons(space, "x", extra_clearance=0.),
                     section_polygons(space, "y", extra_clearance=0.))
         return {p.pipe_id: DualSectionModel(*sections, allow_hard=False,
             pipe_radius=p.planning_radius, required_clearance=p.required_clearance) for p in config.pipes}
+
+    def _replan_space_key(self):
+        from multi_pipeline import planning_space_cache_key
+        if not self.space_path:
+            raise ValueError("缺少规划空间，请先生成规划")
+        path = Path(self.space_path)
+        key = planning_space_cache_key(self.model_dir, self.config.pipes,
+            component_rules=self._environment_rules(),
+            planning_domain=self.config.metadata.get("planning_domain"))
+        try:
+            if path.is_file() and read_json(path.with_name("planning_space.cache.json")).get("cache_key") == key:
+                meta = path.stat()
+                return key, str(path.resolve()), meta.st_size, meta.st_mtime_ns
+        except (OSError, ValueError):
+            pass
+        raise ValueError("环境、管路输入或规划空间已变更，请先重新生成规划；原路线和草稿保留")
 
     def do_configure(self, args):
         """Switch to input view while retaining the completed engineering result."""
@@ -890,54 +912,67 @@ class Workbench:
         pipe = next(p for p in self.config.pipes if p.pipe_id == args["pipe_id"])
         source_version = route_version(route)
         draft = args.get("edit")
-        if draft is not None:
-            if draft.get("kind") != "batch":
-                raise ValueError("局部优化只接收管路途径点草稿")
-            from .editing import apply_waypoints
-            route = apply_waypoints(route, pipe, draft)
-            route = refresh_route(route, pipe, hose_entry(route, pipe), self.models_by_pipe.get(pipe.pipe_id))
+        if draft is not None and draft.get("kind") != "batch":
+            raise ValueError("全线重新规划只接收途径点草稿")
         def progress(message):
             with self.lock:
                 self.job["progress"] = {"message": message}
         self.optimization_candidate = None
-        candidate = optimize_route(route, pipe, self.models_by_pipe.get(pipe.pipe_id), self.routes,
-                                   self.config, args.get("settings"), self.cancel_optimization.is_set, progress)
+        started = time.perf_counter()
+        progress("正在验证环境缓存")
+        space_key = self._replan_space_key()
+        model = self.models_by_pipe.get(pipe.pipe_id)
+        if model is None:
+            raise ValueError("缺少对应的环境校核数据，请重新生成规划")
+        cached = getattr(self, "_replan_space", None)
+        if cached is not None and cached[0] != space_key[1:]:
+            raise ValueError("规划空间文件已变更，请重新打开工程或重新生成规划")
+        if cached is None:
+            space = read_json(self.space_path)
+            if space.get("meta", {}).get("is_checkpoint"):
+                raise ValueError("规划空间尚未构建完成")
+            cached = self._replan_space = (space_key[1:], {"ranges": space["ranges"]})
+        cache_seconds = time.perf_counter()-started
+        candidate = replan_route(route, pipe, cached[1], model, self.routes, self.config,
+                                 draft, self.cancel_optimization.is_set, progress)
         if self.cancel_optimization.is_set():
-            raise ValueError("已取消局部优化，原路线保留")
+            raise ValueError("已取消全线重新规划，原路线和草稿保留")
+        if self._replan_space_key() != space_key:
+            raise ValueError("规划期间环境已变更，原路线和草稿保留")
         candidate["optimization_source_version"] = source_version
-        if draft is not None:
-            candidate["optimization_source_edit"] = copy.deepcopy(draft)
+        candidate["optimization_source_edit"] = copy.deepcopy(draft)
+        candidate["optimization_space_key"] = list(space_key)
         self.optimization_candidate = candidate
         report = candidate["optimization_report"]
-        relaxed = report["settings_relaxed"]
-        settings_text = "；放宽偏好："+"、".join(
-            f"{ {'tolerance_mm':'途径点容差','max_deviation_mm':'额外偏移','influence_mm':'影响范围'}[key] } "
-            f"{values['requested']:g}→{values['effective']:g} mm"
-            for key, values in relaxed.items()) if relaxed else ""
-        message = (f"候选已通过整根校核；路线问题 {report['path_issues_before']}→"
-                   f"{report['path_issues_after']} 项，仍有 {report['all_warnings_after_count']} 项提示"
-                   f"{settings_text}；请比较预览后接受或放弃")
-        return {"message": message}
+        report.update(environment_cache_reused=True, cache_seconds=cache_seconds,
+                      elapsed_seconds=time.perf_counter()-started)
+        return {"message": f"全线候选已通过整管校核（{report['elapsed_seconds']:.1f} 秒）；请比较后接受或放弃"}
 
     def do_accept_optimization(self, args):
         self._require_v3()
         candidate = getattr(self, "optimization_candidate", None)
         if candidate is None or getattr(self, "environment_dirty", False):
             raise ValueError("没有可接受的优化候选")
+        if list(self._replan_space_key()) != candidate["optimization_space_key"]:
+            raise ValueError("规划环境已变更，请重新规划")
         current = next(r for r in self.routes if r["pipe_id"] == candidate["pipe_id"])
         if route_version(current) != candidate["optimization_source_version"]:
             raise ValueError("路线已改变，请重新优化")
-        if candidate.get("optimization_source_edit") is not None and args.get("edit") != candidate["optimization_source_edit"]:
+        if args.get("edit") != candidate.get("optimization_source_edit"):
             raise ValueError("编辑草稿已改变，请重新优化；原路线和草稿保留")
         pipe = next(p for p in self.config.pipes if p.pipe_id == candidate["pipe_id"])
         checked = refresh_route(copy.deepcopy(candidate), pipe, hose_entry(candidate, pipe),
                                 self.models_by_pipe.get(pipe.pipe_id))
+        for key in ("optimization_source_edit", "optimization_space_key", "optimization_source_version"):
+            checked.pop(key, None)
         updated = [copy.deepcopy(checked if r is current else r) for r in self.routes]
         check_pairs(updated, self.config)
         self._require_valid_routes(updated)
+        if list(self._replan_space_key()) != candidate["optimization_space_key"]:
+            raise ValueError("校核期间环境已变更，原路线和草稿保留")
         self._save_route_replacement(updated, OUTPUT / "sessions" / ("optimized_"+stamp()))
         self.optimization_candidate = None
-        return {"message": "已接受局部优化，并保存路线与成本清单"}
+        return {"message": "已接受重新规划的路线，并保存路线与成本清单"}
 
     def do_discard_optimization(self, args):
         self.optimization_candidate = None

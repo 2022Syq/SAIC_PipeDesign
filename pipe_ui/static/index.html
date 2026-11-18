@@ -2,11 +2,11 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>空调管路 · 建模工作台 v3.1</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/app.css">
+  <title>空调管路 · 建模工作台 v3.2</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <a class="skip-link" href="#inspector">跳到管路参数</a>
-  <header><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 24V14a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v4a6 6 0 0 0 6 6h2" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span><div><h1>空调管路</h1><span>建模工作台 · v3.1</span></div></div>
+  <header><div class="brand"><span class="brand-icon" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><path d="M5 24V14a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v4a6 6 0 0 0 6 6h2" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/></svg></span><div><h1>空调管路</h1><span>建模工作台 · v3.2</span></div></div>
     <ol id="steps" aria-label="工作流程"><li class="active"><button id="configureStep" title="查看模型与规格">1 <span>模型与规格</span></button></li><li>2 <span>路径规划</span></li><li><button id="resultStep" disabled title="完成规划后可进入">3 <span>微调与导出</span></button></li></ol>
     <button id="openProject" class="quiet">打开已保存工程</button>
   </header>
@@ -53,15 +53,12 @@
         <p id="editTarget" class="edit-target">请点击选择编辑管路</p>
         <div class="segmented" role="group" aria-label="编辑模式"><button id="routeMode" class="active" aria-pressed="true">管路路径</button><button id="hoseMode" aria-pressed="false">胶管长度 / 位置</button></div>
         <p id="editHint" class="hint">点击管路选点，再拖动 X、Y、Z 轴。起终点、接口方向和挂点固定。</p>
-        <label id="influenceLabel" class="range-label">局部影响范围 <input id="influence" type="number" min="30" max="2000" step="10" value="200"><output id="influenceValue">默认 200 mm</output></label>
-        <label class="field-label">途径点容差 mm（默认 0.1）<input id="waypointTolerance" type="number" min="0.01" step="0.1" value="0.1"></label>
-        <label class="field-label">优化额外偏移 mm（默认 10）<input id="maxDeviation" type="number" min="0.01" step="1" value="10"></label>
-        <button id="resetEditSettings" class="quiet small">恢复默认参数</button>
+        <p class="hint">新路线按顺序通过各途径点，误差不得超过 0.1 mm。</p>
         <div id="draftRecovery" hidden><p>发现与当前路线匹配的未完成编辑草稿。</p><button id="restoreEditDraft">恢复草稿</button><button id="dropEditDraft">删除草稿</button></div>
         <div id="waypointList"></div>
-        <div id="pendingInfo" class="pending-info" hidden>当前为拖动预览，应用后更新参数和警告。</div>
+        <div id="pendingInfo" class="pending-info" hidden>途径点已暂存。发起全线重新规划后，可以比较原路线与候选。</div>
         <div class="button-row"><button id="applyEdit" class="primary" disabled>应用微调</button><button id="undoEdit" disabled>撤销上次拖动</button><button id="discardEdit" disabled>取消本轮</button></div>
-        <div id="optimizationPanel" hidden><button id="optimizeRoute" class="full">局部优化并校核</button><button id="cancelOptimization" hidden>取消优化</button><p id="optimizationProgress" role="status"></p><div id="optimizationCandidate" hidden><p id="optimizationSummary"></p><label><input id="showCandidate" type="checkbox">显示候选（取消勾选看原路线）</label><div class="button-row"><button id="acceptOptimization">接受候选</button><button id="discardOptimization">放弃候选</button></div></div></div>
+        <div id="optimizationPanel" hidden><button id="optimizeRoute" class="full">全线重新规划并校核</button><button id="cancelOptimization" hidden>取消重新规划</button><p id="optimizationProgress" role="status"></p><div id="optimizationCandidate" hidden><p id="optimizationSummary"></p><label><input id="showCandidate" type="checkbox">显示候选（取消勾选看原路线）</label><div class="button-row"><button id="acceptOptimization">接受候选</button><button id="discardOptimization">放弃候选</button></div></div></div>
       </section>
       <div id="inspector" tabindex="-1" role="region" aria-label="管路参数与检查">
       <section id="parametersPanel"><div class="section-head inspector-heading"><h2 id="parameterTitle">管路参数</h2><span class="muted">长度单位 mm</span></div>

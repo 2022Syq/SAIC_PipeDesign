@@ -1463,14 +1463,25 @@ def endpoint_anchor(model: DualSectionModel, endpoint, travel_direction, sign: f
     return candidate
 
 
-def joint_lattice_axes(space: dict, model: DualSectionModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def joint_lattice_axes(
+    space: dict,
+    model: DualSectionModel,
+    waypoints=None,
+    grid_dz=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     xs = model.x_values.copy()
     ys = model.y_values.copy()
     zmin, zmax = [float(v) for v in space["ranges"]["z"]]
-    dz = max(float(getattr(settings, "JOINT_GRID_DZ", 20.0)), 1.0)
+    dz = max(float(grid_dz or getattr(settings, "JOINT_GRID_DZ", 20.0)), 1.0)
     zs = np.arange(zmin, zmax + dz * 0.25, dz, dtype=float)
     if len(zs) == 0:
         zs = np.asarray([zmin], dtype=float)
+    points = [np.asarray(point, dtype=float) for point in waypoints] if waypoints is not None else []
+    if points:
+        extra = np.asarray(points, dtype=float)
+        xs = np.unique(np.concatenate((xs, extra[:, 0])))
+        ys = np.unique(np.concatenate((ys, extra[:, 1])))
+        zs = np.unique(np.concatenate((zs, extra[:, 2])))
     return xs, ys, zs
 
 
@@ -1488,11 +1499,14 @@ def nearby_connector_nodes(
     connection_direction: np.ndarray | None = None,
     direction_from_point: bool = True,
     segment_model: DualSectionModel | None = None,
+    cancelled=lambda: False,
 ) -> list[tuple[tuple[int, int, int], float]]:
     segment_model = segment_model or model
     centers = [nearest_axis_index(values, point[i]) for i, values in enumerate(axes)]
     candidates = []
     for ix in range(max(0, centers[0] - radius), min(len(axes[0]), centers[0] + radius + 1)):
+        if cancelled():
+            raise RuntimeError("route search cancelled")
         for iy in range(max(0, centers[1] - radius), min(len(axes[1]), centers[1] + radius + 1)):
             for iz in range(max(0, centers[2] - radius), min(len(axes[2]), centers[2] + radius + 1)):
                 node = (ix, iy, iz)
@@ -1792,25 +1806,59 @@ def joint_astar_path(
     start_dir: np.ndarray,
     goal_dir: np.ndarray,
     validation_model: DualSectionModel | None = None,
+    waypoints=None,
+    cancelled=None,
+    search_options=None,
 ) -> tuple[np.ndarray, dict]:
     validation_model = validation_model or model
-    axes = joint_lattice_axes(space, model)
+    cancelled = cancelled or (lambda: False)
+    if cancelled():
+        raise RuntimeError("route search cancelled")
+    options = search_options or {}
+    mandatory = [np.asarray(point, dtype=float) for point in waypoints] if waypoints is not None else []
+    if any(point.shape != (3,) or not np.isfinite(point).all() for point in mandatory):
+        raise ValueError("route waypoints must be finite XYZ points")
+    for index, point in enumerate(mandatory, 1):
+        hard, soft, _names = model.point_status(point)
+        in_bounds = (model.x_values[0] <= point[0] <= model.x_values[-1]
+                     and model.y_values[0] <= point[1] <= model.y_values[-1]
+                     and space["ranges"]["z"][0] <= point[2] <= space["ranges"]["z"][1])
+        if hard or not in_bounds or (soft and not profile.allow_soft):
+            raise RuntimeError(f"途径点 {index} {point.tolist()} 不在可通行空间：{_names or '搜索边界或净空不足'}")
+        if index > 1 and np.linalg.norm(point - mandatory[index - 2]) <= 1e-8:
+            raise ValueError("consecutive route waypoints must have distinct coordinates")
+    axes = joint_lattice_axes(space, model, mandatory, options.get("grid_dz"))
     start_anchor = endpoint_anchor(validation_model, start, start_dir, +1.0, profile.allow_soft)
     goal_anchor = endpoint_anchor(validation_model, goal, goal_dir, -1.0, profile.allow_soft)
 
+    # Try the shortest guide through every required point before building a
+    # lattice route. Both branches retain the same endpoint and clearance gates.
+    if options.get("direct"):
+        direct = remove_duplicate_points(np.vstack([start, start_anchor, *mandatory, goal_anchor, goal]))
+        if len(direct) >= 3 and curve_allowed(validation_model, direct, profile.allow_soft):
+            return direct, {
+                "expanded_nodes": 0, "lattice_cost": path_length(direct),
+                "ordered_waypoints": [point.tolist() for point in mandatory],
+                "endpoint_tangency": endpoint_anchor_tangency_info(
+                    direct, start, goal, start_anchor, goal_anchor, start_dir, goal_dir),
+            }
+        raise RuntimeError("途径点之间的直连导线存在环境或管间阻挡")
+
     starts = nearby_connector_nodes(
         start_anchor, axes, model, profile.allow_soft,
-        radius=3,
+        radius=options.get("connector_radius", 3), keep=options.get("connector_count", 24),
         connection_direction=start_dir,
         direction_from_point=True,
         segment_model=validation_model,
+        cancelled=cancelled,
     )
     goals = nearby_connector_nodes(
         goal_anchor, axes, model, profile.allow_soft,
-        radius=3,
+        radius=options.get("connector_radius", 3), keep=options.get("connector_count", 24),
         connection_direction=goal_dir,
         direction_from_point=False,
         segment_model=validation_model,
+        cancelled=cancelled,
     )
     if not starts or not goals:
         raise RuntimeError(
@@ -1819,25 +1867,48 @@ def joint_astar_path(
         )
     goal_cost = {node: cost for node, cost in goals}
 
-    max_nodes = int(getattr(settings, "JOINT_MAX_EXPANDED_NODES", 250000))
-    heuristic_weight = float(getattr(settings, "JOINT_HEURISTIC_WEIGHT", 1.08))
+    max_nodes = options.get("max_nodes", int(getattr(settings, "JOINT_MAX_EXPANDED_NODES", 250000)))
+    heuristic_weight = options.get("weight", float(getattr(settings, "JOINT_HEURISTIC_WEIGHT", 1.08)))
     counter = itertools.count()
     heap = []
     g_score = {}
     came_from = {}
     point_cache = {}
     edge_cache = {}
+    coordinate_cache = {}
 
     def node_point(node):
-        return np.array([axes[0][node[0]], axes[1][node[1]], axes[2][node[2]]], dtype=float)
+        point = coordinate_cache.get(node)
+        if point is None:
+            point = coordinate_cache[node] = np.array([axis[i] for axis, i in zip(axes, node)])
+        return point
 
-    def heuristic(node):
-        return dist(node_point(node), goal_anchor)
+    waypoint_nodes = [
+        tuple(int(np.searchsorted(axis, point[axis_index])) for axis_index, axis in enumerate(axes))
+        for point in mandatory
+    ]
+    if any(not np.allclose(node_point(node), point, atol=1e-8, rtol=0.0)
+           for node, point in zip(waypoint_nodes, mandatory)):
+        raise RuntimeError("could not represent a required waypoint on the search lattice")
+
+    def advance_waypoints(node, next_index):
+        while next_index < len(waypoint_nodes) and node == waypoint_nodes[next_index]:
+            next_index += 1
+        return next_index
+
+    targets = [*mandatory, goal_anchor]
+    tails = [0.] * len(targets)
+    for i in range(len(targets)-2, -1, -1):
+        tails[i] = tails[i+1] + dist(targets[i], targets[i+1])
+
+    def heuristic(node, next_index):
+        return math.dist(node_point(node), targets[next_index]) + tails[next_index]
 
     for node, connector_cost in starts:
-        if connector_cost < g_score.get(node, float("inf")):
-            g_score[node] = connector_cost
-            heapq.heappush(heap, (connector_cost + heuristic_weight * heuristic(node), next(counter), node))
+        state = (node, advance_waypoints(node, 0))
+        if connector_cost < g_score.get(state, float("inf")):
+            g_score[state] = connector_cost
+            heapq.heappush(heap, (connector_cost + heuristic_weight * heuristic(*state), next(counter), state))
 
     neighbor_offsets = [
         (dx, dy, dz)
@@ -1850,25 +1921,34 @@ def joint_astar_path(
     reached = None
     reached_total = float("inf")
 
-    while heap and expanded < max_nodes:
-        f_value, _order, current = heapq.heappop(heap)
-        current_g = g_score.get(current, float("inf"))
-        if f_value > current_g + heuristic_weight * heuristic(current) + 1e-8:
+    horizontal = max(math.hypot(*(goal_anchor-start_anchor)[:2]), 1.)
+    while heap and (max_nodes is None or expanded < max_nodes):
+        if expanded % 32 == 0 and cancelled():
+            raise RuntimeError("route search cancelled")
+        f_value, _order, state = heapq.heappop(heap)
+        current, next_waypoint = state
+        current_g = g_score.get(state, float("inf"))
+        if f_value > current_g + heuristic_weight * heuristic(current, next_waypoint) + 1e-8:
             continue
         expanded += 1
 
-        if current in goal_cost:
-            reached = current
+        if next_waypoint == len(mandatory) and current in goal_cost:
+            reached = state
             reached_total = current_g + goal_cost[current]
             break
 
         if expanded % 5000 == 0:
             print(
                 f"[JOINT:{profile.name}] expanded={expanded} open={len(heap)} "
-                f"distance_to_goal={heuristic(current):.1f}"
+                f"distance_to_goal={heuristic(current, next_waypoint):.1f}"
             )
+            if options.get("progress"):
+                options["progress"](expanded, next_waypoint)
 
         cp = node_point(current)
+        previous_state = came_from.get(state)
+        incoming = cp - node_point(previous_state[0]) if previous_state else None
+        incoming_length = math.hypot(*incoming) if incoming is not None else 0.
         for dx, dy, dz_index in neighbor_offsets:
             neighbor = (current[0] + dx, current[1] + dy, current[2] + dz_index)
             if not (0 <= neighbor[0] < len(axes[0]) and 0 <= neighbor[1] < len(axes[1]) and 0 <= neighbor[2] < len(axes[2])):
@@ -1889,25 +1969,18 @@ def joint_astar_path(
                 continue
 
             npnt = node_point(neighbor)
-            step = dist(cp, npnt)
+            outgoing = npnt - cp
+            step = math.hypot(*outgoing)
             turn_cost = 0.0
-            previous = came_from.get(current)
-            if previous is not None and profile.joint_turn_w > 0.0:
-                pp = node_point(previous)
-                v0 = cp - pp
-                v1 = npnt - cp
-                n0 = float(np.linalg.norm(v0))
-                n1 = float(np.linalg.norm(v1))
-                if n0 > 1e-9 and n1 > 1e-9:
-                    c = max(-1.0, min(1.0, float(np.dot(v0, v1) / (n0 * n1))))
-                    turn_cost = profile.joint_turn_w * math.degrees(math.acos(c)) / 90.0
+            if incoming_length > 1e-9 and step > 1e-9 and profile.joint_turn_w > 0.0:
+                c = max(-1.0, min(1.0, float(np.dot(incoming, outgoing) / (incoming_length * step))))
+                turn_cost = profile.joint_turn_w * math.degrees(math.acos(c)) / 90.0
             diagonal_xy_cost = 0.0
             if dx != 0 and dy != 0 and profile.joint_diagonal_xy_w > 0.0:
                 diagonal_xy_cost = profile.joint_diagonal_xy_w * math.hypot(
                     float(npnt[0] - cp[0]),
                     float(npnt[1] - cp[1]),
                 ) / 20.0
-            horizontal = max(math.hypot(float(goal_anchor[0] - start_anchor[0]), float(goal_anchor[1] - start_anchor[1])), 1.0)
             progress = max(0.0, min(1.0, math.hypot(float(npnt[0] - start_anchor[0]), float(npnt[1] - start_anchor[1])) / horizontal))
             desired_z = (1.0 - progress) * float(start_anchor[2]) + progress * float(goal_anchor[2])
             desired_z += profile.z_bias * math.sin(math.pi * progress)
@@ -1928,22 +2001,48 @@ def joint_astar_path(
                 + turn_cost
                 + diagonal_xy_cost
             )
-            if tentative + 1e-8 < g_score.get(neighbor, float("inf")):
-                g_score[neighbor] = tentative
-                came_from[neighbor] = current
-                priority = tentative + heuristic_weight * heuristic(neighbor)
-                heapq.heappush(heap, (priority, next(counter), neighbor))
+            neighbor_state = (neighbor, advance_waypoints(neighbor, next_waypoint))
+            if tentative + 1e-8 < g_score.get(neighbor_state, float("inf")):
+                g_score[neighbor_state] = tentative
+                came_from[neighbor_state] = state
+                priority = tentative + heuristic_weight * heuristic(*neighbor_state)
+                heapq.heappush(heap, (priority, next(counter), neighbor_state))
 
     if reached is None:
-        raise RuntimeError(f"{profile.name}: joint A* found no route after expanding {expanded} nodes")
+        if cancelled():
+            raise RuntimeError("route search cancelled")
+        limit = "达到阶段节点上限" if heap else "网格队列已搜索完"
+        raise RuntimeError(f"{profile.name}: {limit}（已搜索 {expanded} 个状态）")
 
-    nodes = reconstruct_nodes(came_from, reached)
+    states = [reached]
+    while states[-1] in came_from:
+        states.append(came_from[states[-1]])
+    states.reverse()
+    nodes = [state[0] for state in states]
     lattice_path = np.asarray([node_point(node) for node in nodes], dtype=float)
-    interior = [start_anchor]
-    interior.extend(lattice_path)
-    interior.append(goal_anchor)
-    raw_interior = remove_duplicate_points(np.asarray(interior, dtype=float))
-    smooth_interior = smooth_joint_path(model, raw_interior, profile.allow_soft)
+    interior = np.vstack([start_anchor, lattice_path, goal_anchor])
+    raw_interior = interior
+    if mandatory:
+        # Smooth each interval independently so line-of-sight shortcuts cannot
+        # remove or reorder the exact waypoint vertices.
+        waypoint_positions = [1] * states[0][1]
+        previous_progress = states[0][1]
+        for index, state in enumerate(states[1:], 1):
+            if state[1] > previous_progress:
+                waypoint_positions.append(index + 1)  # account for start_anchor
+                previous_progress = state[1]
+        if len(waypoint_positions) != len(mandatory):
+            raise RuntimeError("search reconstruction lost an ordered waypoint")
+        smooth_parts = []
+        boundaries = [0, *waypoint_positions, len(interior) - 1]
+        for begin, end in zip(boundaries[:-1], boundaries[1:]):
+            part = (smooth_joint_path(model, interior[begin:end + 1], profile.allow_soft)
+                    if options.get("keep_connectors")
+                    else smooth_joint_path_unlocked(model, interior[begin:end + 1], profile.allow_soft))
+            smooth_parts.append(part if not smooth_parts else part[1:])
+        smooth_interior = remove_duplicate_points(np.vstack(smooth_parts))
+    else:
+        smooth_interior = smooth_joint_path(model, raw_interior, profile.allow_soft)
     # Keep endpoint anchors outside line-of-sight smoothing so the requested
     # start/end tangent segments cannot be skipped.
     raw = remove_duplicate_points(np.vstack([start, raw_interior, goal]))
@@ -1965,6 +2064,7 @@ def joint_astar_path(
         "line_of_sight_point_count": int(len(smooth)),
         "smoothed_point_count": int(len(tangent_path)),
         "lattice_cost": float(reached_total),
+        "ordered_waypoints": [point.tolist() for point in mandatory],
         "start_anchor": start_anchor.tolist(),
         "goal_anchor": goal_anchor.tolist(),
         "endpoint_tangency": tangent_info,
@@ -2030,15 +2130,21 @@ def build_joint_route(
     hard_waypoints=None,
     hard_waypoint_names=None,
     hard_waypoint_normals=None,
+    route_waypoints=None,
+    cancelled=None,
+    search_options=None,
 ):
     print(f"\n--- Planning {profile.name} with joint X/Y sections ---")
     validation_model = validation_model or model
     path, search_info = joint_astar_path(
         profile, space, model, start, goal, start_dir, goal_dir,
         validation_model=validation_model,
+        waypoints=route_waypoints,
+        cancelled=cancelled,
+        search_options=search_options,
     )
     hard_points = [np.asarray(point, dtype=float) for point in (hard_waypoints or [])]
-    if hard_points:
+    if hard_points and route_waypoints is None:
         path = _insert_hard_waypoints(path, hard_points, validation_model, profile.allow_soft,
                                       waypoint_normals=hard_waypoint_normals)
     validation = joint_validate_path(validation_model, path)
@@ -2076,6 +2182,7 @@ def build_joint_route(
     meeting_point = path[half].tolist()
     return {
         "name": profile.name,
+        "allow_soft": profile.allow_soft,
         "description": profile.description,
         "strategy_weights": {
             "joint_length_w": float(profile.joint_length_w),
@@ -2432,6 +2539,9 @@ def plan_pipe_routes(
     reserved_routes=None,
     allow_hard_conflicts: bool | None = None,
     section_cache: tuple[list[dict], list[dict], list[dict], list[dict]] | None = None,
+    route_waypoints=None,
+    cancelled=None,
+    progress=None,
 ) -> dict:
     """Plan one configured pipe against an already-built planning space.
 
@@ -2525,6 +2635,10 @@ def plan_pipe_routes(
     clamp_normals = {item['guardian_name']: item['connector']
                      for item in value('double_clamp_constraints', ())}
     for profile in make_profiles():
+        if cancelled is not None and cancelled():
+            raise RuntimeError("route search cancelled")
+        if progress is not None:
+            progress(f"整线搜索：{profile.name}")
         try:
             route = build_joint_route(
                 profile, space, model, start, goal, start_dir, goal_dir,
@@ -2532,8 +2646,12 @@ def plan_pipe_routes(
                 hard_waypoints=hard_waypoints,
                 hard_waypoint_names=hard_waypoint_names,
                 hard_waypoint_normals=[clamp_normals.get(name) for name in hard_waypoint_names],
+                route_waypoints=route_waypoints,
+                cancelled=cancelled,
             )
         except RuntimeError as exc:
+            if cancelled is not None and cancelled():
+                raise RuntimeError("route search cancelled") from exc
             profile_failures.append({
                 "name": profile.name,
                 "type": type(exc).__name__,
