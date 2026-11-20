@@ -102,7 +102,7 @@ function bump(path, s, delta, radius) {
   let low = Math.max(limits[0], s - radius),
     high = Math.min(limits[1], s + radius);
   for (const [a,b] of (state.routes.find(r => r.path === path)?.fixedIntervals || [])) {
-    if (s >= a && s <= b) throw Error("挂点及其两侧直线固定");
+    if (s >= a && s <= b) throw Error("卡扣内的金属直段固定，请选择卡扣外的位置");
     if (b < s) low = Math.max(low,b);
     if (a > s) high = Math.min(high,a);
   }

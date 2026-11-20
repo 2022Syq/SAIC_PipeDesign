@@ -18,6 +18,9 @@ def _unit(vector):
 
 
 def native_quintic_controls(start, end, start_tangent, end_tangent, tensions):
+    if any(len(vector) != 3 or not all(math.isfinite(float(x)) for x in vector)
+           for vector in (start, end, start_tangent, end_tangent)):
+        raise ValueError("CATIA Connect requires finite 3D endpoints and tangents")
     length = math.dist(start, end)
     if not math.isfinite(length) or length <= 1e-9:
         raise ValueError("CATIA Spline endpoints must be distinct")
@@ -189,10 +192,9 @@ def curvature_with_control_uncertainty(segment, outer_diameter, control_error_mm
     if not report["valid"]:
         return report
     controls = segment["control_points"]
-    chord = _unit([controls[-1][j]-controls[0][j] for j in range(3)])
     velocity = [[5*(b[j]-a[j]) for j in range(3)] for a,b in zip(controls,controls[1:])]
     acceleration = [[4*(b[j]-a[j]) for j in range(3)] for a,b in zip(velocity,velocity[1:])]
-    minimum_speed = min(sum(v[j]*chord[j] for j in range(3)) for v in velocity)
+    minimum_speed = report["minimum_speed_lower_mm_per_u"]
     maximum_speed = max(math.sqrt(sum(x*x for x in v)) for v in velocity)
     maximum_acceleration = max(math.sqrt(sum(x*x for x in a)) for a in acceleration)
     e1, e2 = 10*control_error_mm, 80*control_error_mm

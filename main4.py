@@ -280,6 +280,13 @@ def validate_catia_route_geometry(route: dict) -> None:
     route_name = safe_name(route.get("name", "route"))
     segments = route.get("segments") or []
     validate_centerline_segments(segments, route_name=route_name)
+    if route.get("clamp_segments"):
+        from clamp_geometry import clamp_segment_report, has_clamp_materials
+        if not has_clamp_materials(route):
+            raise ValueError("卡扣缺少最终材料组件和中心线，无法导出 CATPart")
+        checked = clamp_segment_report(segments, route["clamp_segments"], route.get("component_segments"))
+        if not checked["valid"]:
+            raise ValueError("卡扣未按序完整穿过金属直线，无法导出 CATPart")
 
     try:
         maximum_angle = float(route.get(
@@ -353,10 +360,31 @@ def validate_catia_route_geometry(route: dict) -> None:
         validate_v3_components(route)
 
 
+def configured_hoses(route: dict) -> list[tuple[dict, float]]:
+    """Match hose entries in station order with the length floor of each final hose."""
+    from pipe_ui.geometry import RouteCurve
+    components = [c for c in route.get("component_segments", []) if c.get("kind") == "hose"]
+    entries = list(route.get("pipe_segments") or [])
+    if entries and len(entries) != len(components):
+        raise ValueError("v3 configured hose entries and final hose components disagree")
+    if len(entries) > 1:
+        total = RouteCurve(route["segments"]).length
+        entries.sort(key=lambda e: float(e.get("position_s_mm", float(e.get("position_ratio", .5))*total)))
+    result = []
+    for index, component in enumerate(components):
+        entry = entries[index] if entries else {}
+        floors = [float(component.get("minimum_length_mm", 100.)),
+                  float(entry.get("min_length_mm", entry.get("hose_length_requirement_mm", 100.)))]
+        if any(not math.isfinite(value) or value <= 0 for value in floors):
+            raise ValueError("胶管配置最小长度必须为有效正数")
+        result.append((entry, max(100., *floors)))
+    return result
+
+
 def validate_v3_components(route: dict) -> None:
     """Recompute new hard requirements rather than trusting saved valid flags."""
     from catia_v3 import component_dimensions, native_connect_definition
-    from hose_spline import validate_spline, deviation_report
+    from hose_spline import validate_spline, hose_length_report
     from pipe_ui.geometry import RouteCurve
     components = route.get("component_segments") or []
     if not components:
@@ -370,14 +398,8 @@ def validate_v3_components(route: dict) -> None:
             fixed = route[key]
             if len(fixed) != 3 or any(not math.isfinite(float(value)) for value in fixed) or math.dist(fixed, actual) > 1e-3:
                 raise ValueError(f"v3 final centerline does not preserve the finite fixed {key}")
-    entries = list(route.get("pipe_segments") or [])
-    route_length = RouteCurve(flattened).length
-    entries.sort(key=lambda entry: float(entry.get("position_s_mm", float(entry.get("position_ratio", .5))*route_length)))
-    hose_count = sum(c.get("kind") == "hose" for c in components)
-    if entries and len(entries) != hose_count:
-        raise ValueError("v3 configured hose entries and final hose components disagree")
+    hoses = iter(configured_hoses(route))
     station = 0.
-    hose_index = 0
     for i, component in enumerate(components):
         if component.get("kind") not in {"aluminum", "sleeve", "hose"}:
             raise ValueError("v3 final component has an unknown material kind")
@@ -404,27 +426,16 @@ def validate_v3_components(route: dict) -> None:
         if len(pieces) != 1 or pieces[0].get("type") != "spline":
             raise ValueError("每段胶管必须使用可精确生成单条 CATIA 连接曲线的样条几何")
         segment = pieces[0]
-        entry = entries[hose_index] if entries else {}
-        hose_index += 1
+        entry, minimum_length = next(hoses)
         if entry.get("cover_spec") is not None and entry["cover_spec"] != component.get("spec_id"):
             raise ValueError("v3 configured hose spec and final component disagree")
         native_connect_definition(segment)
         report = validate_spline(segment, dimensions["outer_diameter"])
         if not report["valid"]:
             raise ValueError(f"CATIA hose validation failed: {report.get('failure_reason')}")
-        minimums = [100., float(component.get("minimum_length_mm", 100.)),
-                    float(entry.get("min_length_mm", entry.get("hose_length_requirement_mm", 100.)))]
-        if any(not math.isfinite(value) or value <= 0 for value in minimums):
-            raise ValueError("胶管配置最小长度必须为有效正数")
-        minimum_length = max(minimums)
-        if report["length_mm"] < minimum_length - 1e-6:
-            raise ValueError(f"胶管本体长度不得小于 {minimum_length:g} mm")
-        reference = segment.get("reference_segments")
-        tolerance = hose_export_tolerance(route, segment)
-        if not reference:
-            raise ValueError("胶管缺少不可变的替换前基准几何")
-        if not deviation_report([segment], reference, tolerance)["valid"]:
-            raise ValueError("胶管相对原基准的最大替换偏差超过上限")
+        if not hose_length_report(segment, minimum_length)["valid"]:
+            raise ValueError(f"胶管本体真实弧长须严格大于 100 mm 且达到配置下限 {minimum_length:g} mm")
+        hose_export_tolerance(route, segment)
         if i == 0 or i + 1 == len(components) or any(components[j].get("kind") != "sleeve" for j in (i-1, i+1)):
             raise ValueError("胶管两端必须各有一只直铝套")
         plane = report["plane"]
@@ -478,7 +489,7 @@ def hose_export_tolerance(route: dict, segment: dict) -> float:
     value = float(route.get("engineering_parameters", {}).get("hose_fit_tolerance_mm",
                   segment.get("fit_report", {}).get("tolerance_mm", 1.)))
     if not math.isfinite(value) or not .1 <= value <= 2.:
-        raise ValueError("胶管样条最大偏差必须在 0.1–2 mm 内")
+        raise ValueError("胶管形状偏好参考值须在 0.1–2 mm 内")
     return value
 
 
@@ -688,11 +699,6 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
     from pipe_ui.editing import waypoint_report
     if not waypoint_report(route)["valid"]:
         raise ValueError("编辑途径点距离或顺序不符合要求")
-    for component in route.get("component_segments", []):
-        if component.get("kind") == "hose":
-            from pipe_ui.geometry import RouteCurve
-            if RouteCurve(component["segments"]).length < 100-1e-6:
-                raise ValueError("胶管本体长度不得小于 100 mm")
     win32 = import_catia_client()
     catia = win32.Dispatch("CATIA.Application")
     catia.Visible = bool(visible)
@@ -766,22 +772,29 @@ def create_catia_part(route: dict, output: Path, radius: float, visible: bool, c
         iges_path = output.with_suffix(".centerlines.igs")
         part_doc.ExportData(str(iges_path), "igs")
         audit["native_connects"] = audit_native_readback(iges_path, named_connects)
-        from hose_spline import make_segment, validate_spline, deviation_report
-        for (name, segment), report in zip(named_connects, audit["native_connects"]):
+        from hose_spline import make_segment, validate_spline, deviation_report, hose_length_report
+        for (name, segment), report, (_, minimum) in zip(named_connects, audit["native_connects"], configured_hoses(route)):
             report.update(connect_features[name])
             component = next(item[0] for item in built if str(item[2].Name) == name)
             readback = make_segment(report["readback_control_points"], plane=segment.get("plane"))
             geometry_report = validate_spline(readback, component_dimensions(component, route)["outer_diameter"],
                                               plane_tolerance=2e-5)
-            tolerance = hose_export_tolerance(route, segment)
-            fit_report = deviation_report([readback], segment["reference_segments"], tolerance)
+            rounding = report["serialization_rounding_bound_mm"]
+            length = hose_length_report(readback, minimum, control_error_mm=rounding)
             curvature = curvature_with_control_uncertainty(readback,
-                component_dimensions(component, route)["outer_diameter"], report["serialization_rounding_bound_mm"])
-            fit_report["max_deviation_upper_mm"] += report["serialization_rounding_bound_mm"]
-            fit_report["valid"] = fit_report["valid"] and fit_report["max_deviation_upper_mm"] <= tolerance
-            report.update(geometry=geometry_report, curvature=curvature, final_deviation=fit_report,
+                component_dimensions(component, route)["outer_diameter"], rounding)
+            reference = segment.get("reference_segments")
+            if reference:
+                tolerance = hose_export_tolerance(route, segment)
+                fit_report = deviation_report([readback], reference, tolerance)
+                fit_report["max_deviation_upper_mm"] += rounding
+                fit_report["measurement_error_mm"] += rounding
+                fit_report.pop("valid")
+                fit_report["within_shape_preference"] = fit_report["max_deviation_upper_mm"] <= tolerance
+                report["final_deviation"] = fit_report
+            report.update(geometry=geometry_report, curvature=curvature, final_length=length,
                           nominal_is_straight=validate_spline(segment, component_dimensions(component, route)["outer_diameter"])["is_straight"])
-            if not geometry_report["valid"] or not curvature["valid"] or not fit_report["valid"]:
+            if not geometry_report["valid"] or not curvature["valid"] or not length["valid"]:
                 raise RuntimeError(f"CATIA Connect Curve readback failed final constraints: {name}")
     bodies = []
     if not centerline_only:

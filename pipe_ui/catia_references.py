@@ -16,6 +16,7 @@ from typing import Any
 import uuid
 
 import numpy as np
+from .progress import report
 
 from .catia_environment import (
     _catia_application, _close_if_owned, _collection_part, _collection_product,
@@ -213,7 +214,11 @@ def _scope_id(source, context, path):
 
 def _scopes(document, recommend: bool):
     source = _source(document)
-    for context in _parts(document):
+    parts = list(_parts(document))
+    for index, context in enumerate(parts):
+        if recommend:
+            report(f"正在检查可选来源 · {context.label}", 15+70*index/len(parts),
+                   index, len(parts), "个部件")
         recommended = _is_reference_part(context) if recommend else False
         for container, path in [(context.part, "Part"), *_sets(context.part)]:
             label = context.label if path == "Part" else f"{context.label} / {_name(container)}"
@@ -231,6 +236,7 @@ def inspect_references(path: str | None = None) -> dict:
         scopes = [scope for scope, _, _ in _scopes(document, recommend=True)]
         if not scopes:
             raise ValueError("文档中没有可读取的参考 Part 或几何集合")
+        report(f"已整理 {len(scopes)} 个可选来源", 93)
         return {"source": _source(document), "scopes": scopes}
 
 
@@ -302,20 +308,31 @@ def read_references(path: str | None, scope_ids: list[str]) -> dict:
                   for scope, context, container in _scopes(document, recommend=False)}
         if wanted - scopes.keys():
             raise ValueError("参考来源已变化，请重新选择 Part 或几何集合")
-        candidates, seen = [], set()
+        candidates, groups = [], {}
         scan_id = uuid.uuid4().hex
-        # Parent plus child selection is harmless: the feature identity is
-        # deduplicated before measurement, never by its label or coordinates.
-        for scope_id in scope_ids:
+        # Deduplicate overlapping parent/child containers before counting their
+        # actual features. Keep one COM collection per set, not one per shape.
+        for index, scope_id in enumerate(scope_ids):
             scope, context, container = scopes[scope_id]
-            for shape, tree_path in _scope_shapes(container, scope["tree_path"]):
-                key = (context.occurrence, tree_path)
-                if key in seen:
-                    continue
-                seen.add(key)
-                item = _measure_candidate(source, context, shape, tree_path, scan_id)
-                if item is not None:
-                    candidates.append(item)
+            report("正在统计所选范围的几何对象", 12+8*index/len(scope_ids), index, len(scope_ids), "个来源")
+            for child, path in [(container, scope["tree_path"]), *_sets(container, scope["tree_path"])]:
+                key = (context.occurrence, path)
+                if key not in groups:
+                    shapes = _value(child, "HybridShapes")
+                    groups[key] = (context, path, shapes, _count(shapes))
+        total = sum(count for _, _, _, count in groups.values())
+        completed = 0
+        for context, path, shapes, count in groups.values():
+            for index in range(1, count+1):
+                report("正在测量候选点线", 20+65*completed/total, completed, total, "个几何对象")
+                shape = _item(shapes, index)
+                if shape is not None:
+                    tree_path = f"{path}/HybridShapes/{index}:{_name(shape)}"
+                    item = _measure_candidate(source, context, shape, tree_path, scan_id)
+                    if item is not None:
+                        candidates.append(item)
+                completed += 1
+        report("已扫描所选几何对象", 85, completed, total, "个几何对象")
         if not candidates:
             raise ValueError("所选来源中没有可用的点或直线")
         return {"source": source, "candidates": candidates, "scope_ids": list(scope_ids)}

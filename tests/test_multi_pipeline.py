@@ -220,3 +220,96 @@ def test_catia_rejects_invalid_double_clamp_before_com(tmp_path):
     with pytest.raises(ValueError, match='invalid double clamps'):
         create_catia_part({'double_clamp_reports': [{'valid': False}]},
                           tmp_path / 'blocked.CATPart', 4.5, False, False)
+
+
+@pytest.mark.parametrize('second_valid,recovery_valid', [(True, False), (False, True), (False, False)])
+def test_sleeve_recovery_runs_after_original_guides_and_preserves_acceptance(
+    monkeypatch, tmp_path, second_valid, recovery_valid
+):
+    from main3 import SleeveLayoutSearchError
+    from multi_pipeline import run_multi_pipe
+    from pipe_config import RunConfig
+
+    path = [[0., 0., 0.], [300., 0., 0.]]
+    config = RunConfig.from_dict({'pipes': [{
+        'pipe_id': 'A', 'start': path[0], 'goal': path[1], 'pipe_spec': 'metal_9',
+        'start_dir': [10., 0., 0.], 'goal_dir': [310., 0., 0.],
+    }]})
+    section = {'free_regions': [{'polygon': [[-400, -400], [400, -400], [400, 400], [-400, 400]]}]}
+    space = {'x_sections': [section], 'y_sections': [section]}
+    guides = [{'name': name, 'path': path, 'pipe_id': 'A'} for name in ('first', 'second')]
+    monkeypatch.setattr('main1.build_shared_space', lambda *args: space)
+    monkeypatch.setattr('main2.plan_pipe_routes', lambda *args: {'routes': guides})
+    calls = []
+
+    def engineer(guide, pipe, color, collision_model, recover_sleeves=False):
+        calls.append((guide['name'], recover_sleeves))
+        if not recover_sleeves and guide['name'] == 'first':
+            raise SleeveLayoutSearchError('short sleeve back length', {'aluminum_sleeve_back_length': 1})
+        if not recover_sleeves and not second_valid:
+            raise RuntimeError('invalid bend')
+        return {**guide, 'guide_path': path, 'engineered_path': path,
+                'constraint_report': {'valid': (not recover_sleeves or recovery_valid)}}
+
+    monkeypatch.setattr('main3.engineer_pipe_route', engineer)
+    result = run_multi_pipe(config, output_root=tmp_path, skip_catia=True, write_html=False)
+    assert calls == [('first', False), ('second', False)] + ([] if second_valid else [('first', True)])
+    assert result['routes'][0]['exportable'] is (second_valid or recovery_valid)
+    if second_valid or recovery_valid:
+        assert result['routes'][0]['name'] == ('second' if second_valid else 'first')
+    assert result['manifest']['pipes'][0]['failed_candidates'][0]['hose_candidate_rejections'] == {
+        'aluminum_sleeve_back_length': 1}
+
+
+@pytest.mark.parametrize("enabled,slacks,lengths,chosen", [(True, [0., 36., 45.], [301., 302., 303.], 1),
+    (True, [0., 21., 12.], [301., 302., 303.], 1), (False, [0., 36., 45.], [301., 302., 303.], 0),
+    (None, [35., 4., 8.], [340., 320., 300.], 2)])
+def test_installation_slack_preference_among_formal_guides(monkeypatch, tmp_path, enabled, slacks, lengths, chosen):
+    from multi_pipeline import run_multi_pipe
+    from pipe_config import RunConfig
+    path = [[0., 0., 0.], [300., 0., 0.]]
+    config = RunConfig.from_dict({"pipes": [{"pipe_id": "A", "pipe_spec": "metal_9",
+        "start": path[0], "goal": path[1], "start_dir": [10.,0.,0.], "goal_dir": [310.,0.,0.],
+        "engineering_parameters": {} if enabled is None else {"hose_slack_preferred": enabled}}]})
+    section = {"free_regions": [{"polygon": [[-400,-400],[400,-400],[400,400],[-400,400]]}]}
+    monkeypatch.setattr("main1.build_shared_space", lambda *args: {"x_sections":[section], "y_sections":[section]})
+    guides = [{"name": str(i), "path": path, "pipe_id": "A"} for i in range(len(slacks))]
+    monkeypatch.setattr("main2.plan_pipe_routes", lambda *args: {"routes": guides})
+    def engineer(guide, pipe, **kwargs):
+        report = {"kind": "hose", "spline_report": {"slack_mm": slacks[int(guide["name"])]}}
+        return {**guide, "guide_path": path, "engineered_path": path, "constraint_report": {"valid": True},
+                "engineered_length": lengths[int(guide["name"])],
+                "hose_layout": {"components": [report]}}
+    monkeypatch.setattr("main3.engineer_pipe_route", engineer)
+    result = run_multi_pipe(config, output_root=tmp_path, skip_catia=True, write_html=False)
+    assert result["routes"][0]["name"] == str(chosen)
+
+
+def test_corridor_search_receives_certified_neighbours_after_all_local_retries(monkeypatch, tmp_path):
+    from main3 import SleeveLayoutSearchError
+    from multi_pipeline import run_multi_pipe
+    from pipe_config import RunConfig
+
+    config = RunConfig.from_dict({'pipes': [
+        {'pipe_id': name, 'pipe_spec': 'metal_9', 'start': [0., y, 0.], 'goal': [300., y, 0.],
+         'start_dir': [10., y, 0.], 'goal_dir': [310., y, 0.]}
+        for name, y in [('A', 0.), ('B', 50.)]]})
+    section = {'free_regions': [{'polygon': [[-400,-400], [400,-400], [400,400], [-400,400]]}]}
+    monkeypatch.setattr('main1.build_shared_space', lambda *a: {'x_sections': [section], 'y_sections': [section]})
+    def plan(space, pipe, **kwargs):
+        return {'routes': [{'name': name, 'path': [pipe.start, pipe.goal]} for name in ('first', 'same')]}
+    monkeypatch.setattr('main2.plan_pipe_routes', plan)
+    stages = []
+    def engineer(guide, pipe, color, collision_model, *, recover_sleeves=False,
+                 recovery_stage=None, reserved_hose_routes=()):
+        if pipe.pipe_id == 'B':
+            stages.append(recovery_stage)
+            if recovery_stage != 'corridor':
+                raise SleeveLayoutSearchError('直套邻近空间不足')
+            assert [(p.pipe_id, r['formal_valid']) for p, r in reserved_hose_routes] == [('A', True)]
+        return {**guide, 'pipe_id': pipe.pipe_id, 'guide_path': guide['path'], 'engineered_path': guide['path'],
+                'constraint_report': {'valid': True}}
+    monkeypatch.setattr('main3.engineer_pipe_route', engineer)
+    result = run_multi_pipe(config, output_root=tmp_path, skip_catia=True, write_html=False)
+    assert stages == [None, None, 'short', 'short', 'extended', 'extended', 'corridor']
+    assert result['manifest']['status'] == 'completed'

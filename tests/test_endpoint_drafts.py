@@ -18,12 +18,13 @@ def configured(count=1):
             "start_dir": [25, i * 40, 0], "goal_dir": [325, i * 40, 0],
             "priority": i, "required_clearance": 3,
             "engineering_parameters": {"metal_wall_thickness": 1.3},
-            "required_hangers": [{"name": f"挂点{i}", "point": [150, i * 40, 0]}],
+            "clamp_segments": [{"id": "local-1", "name": "卡扣1",
+                                "entry": [140, i * 40, 0], "exit": [160, i * 40, 0]}],
             "pipe_segments": [{"core_spec": "metal_9", "cover_spec": "hose_8DE3",
                                "hose_length_mm": 75, "position_ratio": .6}],
         } for i in range(count)],
-        "double_clamps": ([{"name": "双管夹", "pipe_a": "PIPE_01", "guardian_a": "挂点0",
-                            "pipe_b": "PIPE_02", "guardian_b": "挂点1"}] if count > 1 else []),
+        "double_clamps": ([{"name": "双管夹", "pipe_a": "PIPE_01", "clamp_a": "local-1",
+                            "pipe_b": "PIPE_02", "clamp_b": "local-1"}] if count > 1 else []),
     })
 
 
@@ -52,7 +53,7 @@ def test_legacy_round_trip_keeps_exact_endpoints_engineering_and_metadata():
     loaded = json.loads(json.dumps(draft, ensure_ascii=False))
     rebuilt = build_config(loaded)
     assert asdict(rebuilt) == asdict(config)
-    assert len(draft["candidates"]) == 12
+    assert len(draft["candidates"]) == 16
     assert all(c["legacy"] for c in draft["candidates"])
 
 
@@ -119,7 +120,7 @@ def test_any_enabled_pipe_subset_and_clamp_membership(selection):
     config = build_config(draft)
     assert [p.pipe_id for p in config.pipes] == [f"PIPE_{i + 1:02d}" for i in selection]
     assert bool(config.double_clamps) == ({0, 1} <= set(selection))
-    assert all(p.required_hangers for p in config.pipes)
+    assert all(p.clamp_segments for p in config.pipes)
     if not config.double_clamps:
         assert all(not p.double_clamp_constraints for p in config.pipes)
 
@@ -238,8 +239,8 @@ def test_missing_direction_line_is_saved_stale_and_blocks_plan():
 def test_validation_result_is_deep_copy_of_nested_engineering_data():
     draft = from_config(configured())
     result = validate_draft(draft)
-    result["pipes"][0]["config"]["required_hangers"][0]["point"] = [999, 0, 0]
-    assert draft["pipes"][0]["config"]["required_hangers"][0]["point"] != [999, 0, 0]
+    result["pipes"][0]["config"]["clamp_segments"][0]["entry"] = [999, 0, 0]
+    assert draft["pipes"][0]["config"]["clamp_segments"][0]["entry"] != [999, 0, 0]
 
 
 def two_point_draft(reversed_direction=False):

@@ -1,86 +1,94 @@
-"""Candidate bindings for the existing ordered ``required_hangers`` input."""
+"""Ordered workbench clamp segments, bound to CATIA candidate identities."""
 from __future__ import annotations
 
-from collections import Counter
+import math
 from collections.abc import Mapping
+from urllib.parse import quote
 
-from pipe_config import GuardianPoint
+from pipe_config import ClampSegment, GuardianPoint
 
 
-def normalize_hangers(row, candidates, catalogue):
-    """Migrate saved bindings and derive coordinates from measured candidates."""
+PORTS = (("entry", "A 入口"), ("exit", "B 出口"))
+
+
+def _add_saved_point(candidates, catalogue, identity, name, xyz, path):
+    point = GuardianPoint(name, xyz)
+    if identity not in candidates:
+        candidate = {"id": identity, "name": point.name, "kind": "point", "point": list(point.point),
+                     "legacy": True, "tree_path": path}
+        candidates[identity] = candidate
+        catalogue.append(candidate)
+    return identity
+
+
+def normalize_clamps(row, candidates, catalogue):
+    """Only binding IDs select a measured point. Partial segments stay editable."""
     pipe_id, config = row["pipe_id"], row["config"]
-    if "hanger_state" not in row and "hanger_ids" not in row:
-        inherited = config.get("required_hangers")
-        if inherited is None:
-            row.update(hanger_state="unset", hanger_ids=[])
-        else:
-            if isinstance(inherited, Mapping):
-                inherited = [{"name": name, "point": point} for name, point in inherited.items()]
-            if not isinstance(inherited, (list, tuple)):
-                raise ValueError(f"{pipe_id} 挂点必须是列表")
-            ids = []
-            for index, value in enumerate(inherited):
-                if not isinstance(value, Mapping):
-                    raise ValueError(f"{pipe_id} 旧工程挂点格式无效")
-                guardian = GuardianPoint(value.get("name"), value.get("point"))
-                identity = f"legacy:{pipe_id}:hanger:{index}"
-                candidate = {"id": identity, "name": guardian.name, "kind": "point",
-                             "point": list(guardian.point), "legacy": True,
-                             "tree_path": f"旧工程/{pipe_id}/挂点/{guardian.name}"}
-                if identity in candidates and candidates[identity] != candidate:
-                    raise ValueError(f"{pipe_id} 旧工程挂点身份冲突，请重新打开工程")
-                if identity not in candidates:
-                    candidates[identity] = candidate
-                    catalogue.append(candidate)
-                ids.append(identity)
-            row.update(hanger_state="selected" if ids else "none", hanger_ids=ids)
-
-    state, identities = row.get("hanger_state"), row.get("hanger_ids")
-    if state not in {"unset", "none", "selected"}:
-        raise ValueError(f"{pipe_id} 挂点状态无效")
-    if not isinstance(identities, (list, tuple)) or any(not isinstance(i, str) or not i for i in identities):
-        raise ValueError(f"{pipe_id} 挂点引用必须是候选点编号列表")
-    if len(set(identities)) != len(identities):
-        raise ValueError(f"{pipe_id} 不能重复选择同一个挂点")
-    if bool(identities) != (state == "selected"):
-        raise ValueError(f"{pipe_id} 挂点状态与所选挂点不一致")
-    row["hanger_ids"] = list(identities)
-    selected = []
-    for identity in identities:
-        candidate = candidates.get(identity)
-        if candidate is None or candidate["kind"] != "point":
-            raise ValueError(f"{pipe_id} 挂点引用无效，请重新选择点")
-        selected.append(candidate)
-    counts = Counter(item["name"] for item in selected)
-    guardians = []
-    for item in selected:
-        # The existing planner identifies hangers by name. Distinct same-named
-        # CATIA points stay distinct; inherited clamp names remain unchanged.
-        name = item["name"]
-        if counts[name] > 1 and not item.get("legacy"):
-            name = f"{name} [{item['id']}]"
-        guardians.append({"name": name, "point": list(item["point"])})
-    if len({item["name"] for item in guardians}) != len(guardians):
-        raise ValueError(f"{pipe_id} 旧工程挂点名称重复")
-    config["required_hangers"] = guardians
-
-
-def require_hangers(row, candidates):
-    if row["hanger_state"] == "unset":
-        raise ValueError(f"{row['pipe_id']}：请先选择挂点，或明确确认本管无挂点")
-    for identity in row["hanger_ids"]:
-        candidate = candidates[identity]
-        if candidate.get("stale"):
-            raise ValueError(f"{row['pipe_id']}：挂点“{candidate['name']}”来源已失效，请重新选择")
+    # Keep the measured catalogue from bound drafts. A missing old identity
+    # still has a usable saved coordinate in coordinate-only configurations.
+    inherited = config.get("required_hangers", ()) or ()
+    if isinstance(inherited, Mapping):
+        inherited = [{"name": name, "point": xyz} for name, xyz in inherited.items()]
+    old_ids = row.get("hanger_ids") or []
+    for index, value in enumerate(inherited):
+        if index < len(old_ids) and old_ids[index] in candidates:
+            continue
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{pipe_id} 旧工程挂点格式无效")
+        _add_saved_point(candidates, catalogue, f"legacy:{pipe_id}:hanger:{index}",
+                         value.get("name"), value.get("point"), f"旧工程/{pipe_id}/挂点/{value.get('name')}")
+    if "clamp_segments" not in row:
+        bindings = []
+        for item in config.get("clamp_segments", ()):
+            segment = ClampSegment(**item)
+            binding = {"id": segment.id, "name": segment.name}
+            for port, label in PORTS:
+                identity = f"saved-clamp:{quote(pipe_id, safe='')}:{quote(segment.id, safe='')}:{port}"
+                binding[f"{port}_id"] = _add_saved_point(
+                    candidates, catalogue, identity, f"{segment.name} {label}", getattr(segment, port),
+                    f"已保存/{pipe_id}/{segment.name}/{label}")
+            bindings.append(binding)
+        row["clamp_segments"] = bindings
+    row.pop("hanger_ids", None)
+    row.pop("hanger_state", None)
+    config["required_hangers"] = []
+    config.pop("double_clamp_constraints", None)
+    segments = row["clamp_segments"]
+    if not isinstance(segments, (list, tuple)):
+        raise ValueError(f"{pipe_id} 卡扣必须是有序列表")
+    seen = set()
+    measured = []
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            raise ValueError(f"{pipe_id} 卡扣格式无效")
+        for key in ("id", "name"):
+            if not isinstance(segment.get(key), str) or not segment[key].strip():
+                raise ValueError(f"{pipe_id} 卡扣编号和名称不能为空")
+            segment[key] = segment[key].strip()
+        if segment["id"] in seen:
+            raise ValueError(f"{pipe_id} 卡扣编号重复")
+        seen.add(segment["id"])
+        current = {"id": segment["id"], "name": segment["name"]}
+        for port, label in PORTS:
+            identity = segment.setdefault(f"{port}_id", None)
+            if identity is None:
+                continue
+            if not isinstance(identity, str) or identity not in candidates or candidates[identity]["kind"] != "point":
+                raise ValueError(f"{pipe_id} {segment['name']} {label} 引用无效，请重新选择点")
+            current[port] = list(candidates[identity]["point"])
+        if "entry" in current and "exit" in current:
+            measured.append(current)
+    config["clamp_segments"] = measured
 
 
-def require_clamp_hangers(pipes, clamps):
-    """Explain a dangling existing clamp without deleting or redesigning it."""
-    names = {pipe["pipe_id"]: {hanger["name"] for hanger in pipe["required_hangers"]}
-             for pipe in pipes}
-    for clamp in clamps:
-        for side in ("a", "b"):
-            pipe_id, name = clamp[f"pipe_{side}"], clamp[f"guardian_{side}"]
-            if name not in names[pipe_id]:
-                raise ValueError(f"{pipe_id} 挂点“{name}”仍被双管夹“{clamp['name']}”引用，不能移除；请保留原挂点绑定")
+def require_clamps(row, candidates):
+    for segment in row["clamp_segments"]:
+        title = f"{row['pipe_id']} {segment['name']}"
+        for port, label in PORTS:
+            identity = segment[f"{port}_id"]
+            if not identity:
+                raise ValueError(f"{title} 缺少 {label}，请完成选点或删除该卡扣")
+            if candidates[identity].get("stale"):
+                raise ValueError(f"{title} {label} 来源已失效，请重新选择")
+        if math.dist(candidates[segment["entry_id"]]["point"], candidates[segment["exit_id"]]["point"]) <= 1e-9:
+            raise ValueError(f"{title} 的 A 入口与 B 出口重合，请重新选点")

@@ -105,7 +105,8 @@ def worker_boundary(monkeypatch, app, *, invalid_routes=None):
 
     def refreshed(route, _pipe, _entry, _model=None):
         return {**route, "constraint_version": "v3", "geometry_report": {"valid": True},
-                "protected_waypoint_geometry": {"valid": True}, "formal_valid": True, "exportable": True}
+                "clamp_segment_report": {"valid": True}, "protected_waypoint_geometry": {"valid": True},
+                "formal_valid": True, "exportable": True}
 
     monkeypatch.setattr(app_module.subprocess, "Popen", launch)
     monkeypatch.setattr(app_module, "refresh_route", refreshed)
@@ -369,28 +370,31 @@ def test_worker_route_ids_must_exactly_match_selected_pipes(workbench, monkeypat
     assert workbench.endpoint_draft == original_draft
 
 
-def test_hanger_selection_round_trips_and_uses_server_candidate_coordinates(workbench, tmp_path):
+def test_clamp_selection_round_trips_and_uses_server_candidate_coordinates(workbench, tmp_path):
     configure(workbench)
     workbench.endpoint_draft["candidates"].extend([
         {"id": "g1", "name": "挂点1", "kind": "point", "point": [200, 10, 0]},
         {"id": "g2", "name": "挂点2", "kind": "point", "point": [400, 20, 0]}])
     local = copy.deepcopy(workbench.endpoint_draft)
-    local["pipes"][0].update(hanger_state="selected", hanger_ids=["g2", "g1"])
+    local["pipes"][0]["clamp_segments"] = [
+        {"id": "id-1", "name": "卡扣1", "entry_id": "g2", "exit_id": "g1"}]
     local["candidates"][-1]["point"] = [999, 999, 999]
-    local["pipes"][0]["config"]["required_hangers"] = [{"name": "forged", "point": [999, 0, 0]}]
-    saved = workbench.do_save_draft({"draft": local, "directory": str(tmp_path / "挂点草稿")})
+    local["pipes"][0]["config"]["clamp_segments"] = [{"id": "forged", "entry": [999, 0, 0]}]
+    saved = workbench.do_save_draft({"draft": local, "directory": str(tmp_path / "卡扣草稿")})
     workbench.do_open_project({"path": saved["path"]})
     row = workbench.endpoint_draft["pipes"][0]
-    assert row["hanger_state"] == "selected" and row["hanger_ids"] == ["g2", "g1"]
-    assert [g["point"] for g in row["config"]["required_hangers"]] == [[400, 20, 0], [200, 10, 0]]
+    assert row["clamp_segments"] == local["pipes"][0]["clamp_segments"]
+    assert row["config"]["clamp_segments"] == [
+        {"id": "id-1", "name": "卡扣1", "entry": [400, 20, 0], "exit": [200, 10, 0]}]
 
 
-def test_unset_hangers_stop_plan_before_worker_launch(workbench, monkeypatch):
+def test_partial_clamps_stop_plan_before_worker_launch(workbench, monkeypatch):
     configure(workbench)
     local = copy.deepcopy(workbench.endpoint_draft)
-    local["pipes"][0]["hanger_state"] = "unset"
+    local["pipes"][0]["clamp_segments"] = [{
+        "id": "id-1", "name": "卡扣1", "entry_id": local["pipes"][0]["start_id"], "exit_id": None}]
     monkeypatch.setattr(app_module.subprocess, "Popen", lambda *a, **kw: pytest.fail("must reject before planner launch"))
-    with pytest.raises(ValueError, match="明确确认本管无挂点"):
+    with pytest.raises(ValueError, match="卡扣1.*缺少 B 出口"):
         workbench.do_plan({"draft": local})
     assert workbench.stage == "configure"
 
@@ -399,10 +403,10 @@ def test_browser_cannot_inject_legacy_hangers_by_omitting_binding_fields(workben
     configure(workbench)
     local = copy.deepcopy(workbench.endpoint_draft)
     row = local["pipes"][0]
-    del row["hanger_state"], row["hanger_ids"]
+    del row["clamp_segments"]
     row["config"]["required_hangers"] = [{"name": "forged", "point": [999, 0, 0]}]
     result = workbench._input_draft({"draft": local})
-    assert result["pipes"][0]["hanger_state"] == "none"
+    assert result["pipes"][0]["clamp_segments"] == []
     assert result["pipes"][0]["config"]["required_hangers"] == []
 
 
@@ -436,7 +440,7 @@ def test_explicit_config_keeps_legacy_input_compatibility(tmp_path, monkeypatch)
     app = Workbench(config_path=config_path, model_dir=models)
     try:
         assert len(app.config.pipes) == 1 and app.model_dir == models
-        assert app.endpoint_draft["pipes"][0]["hanger_state"] == "none"
+        assert app.endpoint_draft["pipes"][0]["clamp_segments"] == []
         assert "chosen.json" in app.point_source
     finally:
         app.executor.shutdown(wait=False, cancel_futures=True)

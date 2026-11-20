@@ -36,18 +36,45 @@ class GuardianPoint:
 
 
 @dataclass(frozen=True)
+class ClampSegment:
+    """One ordered, directed straight section fixed by its two measured ports."""
+
+    id: str
+    name: str
+    entry: Vector3
+    exit: Vector3
+
+    def __post_init__(self) -> None:
+        for key in ("id", "name"):
+            value = getattr(self, key)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("卡扣编号和名称不能为空")
+            object.__setattr__(self, key, value.strip())
+        for key in ("entry", "exit"):
+            object.__setattr__(self, key, _vector(getattr(self, key), f"{self.name}.{key}"))
+        if math.dist(self.entry, self.exit) <= 1e-9:
+            raise ValueError(f"{self.name} 的 A 入口与 B 出口重合，请重新选点")
+
+
+@dataclass(frozen=True)
 class DoubleClamp:
-    """A two-pipe clamp whose two hanger points define one fixed span."""
+    """An explicit pair of pipe-local segments, or a legacy pair of guardians."""
 
     name: str
     pipe_a: str
-    guardian_a: str
-    pipe_b: str
-    guardian_b: str
+    guardian_a: str | None = None
+    pipe_b: str = ""
+    guardian_b: str | None = None
     tangent_tolerance_deg: float = 5.0
+    clamp_a: str | None = None
+    clamp_b: str | None = None
 
     def __post_init__(self) -> None:
-        for field_name in ("name", "pipe_a", "guardian_a", "pipe_b", "guardian_b"):
+        segment_pair = self.clamp_a is not None or self.clamp_b is not None
+        if segment_pair and (self.guardian_a is not None or self.guardian_b is not None):
+            raise ValueError("双管夹不能同时引用旧挂点和双点卡扣")
+        pair_fields = ("clamp_a", "clamp_b") if segment_pair else ("guardian_a", "guardian_b")
+        for field_name in ("name", "pipe_a", "pipe_b", *pair_fields):
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"double_clamps.{field_name} must be a non-empty string")
@@ -67,16 +94,18 @@ class DoubleClamp:
     def from_dict(cls, value: Mapping[str, Any], index: int = 0) -> "DoubleClamp":
         if not isinstance(value, Mapping):
             raise ValueError(f"double_clamps[{index}] must be an object")
-        required = ("name", "pipe_a", "guardian_a", "pipe_b", "guardian_b")
+        required = ("name", "pipe_a", "pipe_b")
         missing = [name for name in required if not value.get(name)]
         if missing:
             raise ValueError(f"double_clamps[{index}] missing: {', '.join(missing)}")
         return cls(
             name=value["name"],
             pipe_a=value["pipe_a"],
-            guardian_a=value["guardian_a"],
+            guardian_a=value.get("guardian_a"),
             pipe_b=value["pipe_b"],
-            guardian_b=value["guardian_b"],
+            guardian_b=value.get("guardian_b"),
+            clamp_a=value.get("clamp_a"),
+            clamp_b=value.get("clamp_b"),
             tangent_tolerance_deg=value.get("tangent_tolerance_deg", 5.0),
         )
 
@@ -212,6 +241,7 @@ class PipeInstance:
     # catalogue remains the default; this mapping records deliberate overrides
     # without mutating the shared settings table.
     engineering_parameters: Mapping[str, Any] = field(default_factory=dict)
+    clamp_segments: tuple[ClampSegment, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.pipe_id, str) or not self.pipe_id.strip():
@@ -232,6 +262,18 @@ class PipeInstance:
         )
         object.__setattr__(self, "priority", _priority(self.priority))
         object.__setattr__(self, "required_hangers", _guardians(self.required_hangers, "required_hangers"))
+        if not isinstance(self.clamp_segments, (list, tuple)):
+            raise ValueError(f"{self.pipe_id} 卡扣必须是有序列表")
+        segments = []
+        for item in self.clamp_segments:
+            if isinstance(item, Mapping):
+                item = ClampSegment(*(item.get(key) for key in ("id", "name", "entry", "exit")))
+            if not isinstance(item, ClampSegment):
+                raise ValueError(f"{self.pipe_id} 卡扣格式无效")
+            segments.append(item)
+        if len({s.id for s in segments}) != len(segments):
+            raise ValueError(f"{self.pipe_id} 卡扣编号重复")
+        object.__setattr__(self, "clamp_segments", tuple(segments))
         if not isinstance(self.allow_hard_conflicts, bool):
             raise ValueError("allow_hard_conflicts must be a boolean")
         if not isinstance(self.allow_inter_pipe_conflicts, bool):
@@ -260,6 +302,8 @@ class PipeInstance:
         object.__setattr__(self, "double_clamp_constraints", tuple(normalized_clamps))
         if not isinstance(self.engineering_parameters, Mapping):
             raise ValueError("engineering_parameters must be an object")
+        if type(self.engineering_parameters.get("hose_slack_preferred", False)) is not bool:
+            raise ValueError("胶管安装余量推荐必须为开或关")
         object.__setattr__(self, "engineering_parameters", dict(self.engineering_parameters))
         if self.start == self.start_dir:
             raise ValueError("start_dir must differ from start")
@@ -338,6 +382,7 @@ class PipeInstance:
             pipe_segments=value.get("pipe_segments", ()),
             double_clamp_constraints=value.get("double_clamp_constraints", ()),
             engineering_parameters=value.get("engineering_parameters", {}),
+            clamp_segments=value.get("clamp_segments", ()),
         )
 
 
@@ -402,6 +447,28 @@ class RunConfig:
         for clamp in clamps:
             if clamp.pipe_a not in pipe_by_id or clamp.pipe_b not in pipe_by_id:
                 raise ValueError(f"double clamp {clamp.name} references an unknown pipe")
+            if clamp.clamp_a is not None:
+                pair = []
+                for pipe_id, segment_id in ((clamp.pipe_a, clamp.clamp_a), (clamp.pipe_b, clamp.clamp_b)):
+                    segment = next((s for s in pipe_by_id[pipe_id].clamp_segments if s.id == segment_id), None)
+                    if segment is None:
+                        raise ValueError(f"双管夹 {clamp.name} 引用的 {pipe_id} 卡扣 {segment_id} 不存在")
+                    pair.append(segment)
+                first, second = pair
+                centers = [tuple((a + b) * 0.5 for a, b in zip(s.entry, s.exit)) for s in pair]
+                if math.dist(*centers) <= 1e-9:
+                    raise ValueError(f"双管夹 {clamp.name} 的两条卡扣直段中点重合，无法确定夹具连接方向")
+                for own, other, pipe_id, other_pipe in (
+                    (first, second, clamp.pipe_a, clamp.pipe_b),
+                    (second, first, clamp.pipe_b, clamp.pipe_a),
+                ):
+                    enriched[pipe_id].append({
+                        "name": clamp.name, "clamp_id": own.id, "other_pipe_id": other_pipe,
+                        "other_clamp_id": other.id, "entry": own.entry, "exit": own.exit,
+                        "other_entry": other.entry, "other_exit": other.exit,
+                        "tangent_tolerance_deg": clamp.tangent_tolerance_deg,
+                    })
+                continue
             guardian_a = next((g for g in pipe_by_id[clamp.pipe_a].required_hangers if g.name == clamp.guardian_a), None)
             guardian_b = next((g for g in pipe_by_id[clamp.pipe_b].required_hangers if g.name == clamp.guardian_b), None)
             if guardian_a is None or guardian_b is None:
@@ -543,7 +610,8 @@ def _merge_measured_into_raw_config(config_payload: Any, measured_payload: Any) 
     return merged_payload
 
 
-def load_run_config(path: str | Path, measured: Mapping[str, Any] | str | Path | None = None) -> RunConfig:
+def load_run_config(path: str | Path, measured: Mapping[str, Any] | str | Path | None = None, *,
+                    read_config=RunConfig.from_dict) -> RunConfig:
     """Read, optionally merge measured coordinates, and validate a run config."""
     payload = _read_json_payload(path, "run config")
     if measured is not None:
@@ -553,7 +621,7 @@ def load_run_config(path: str | Path, measured: Mapping[str, Any] | str | Path |
             else measured
         )
         payload = _merge_measured_into_raw_config(payload, measured_payload)
-    return RunConfig.from_dict(payload)
+    return read_config(payload)
 
 
 def merge_measured_points(config: RunConfig, measured: Mapping[str, Any] | str | Path) -> RunConfig:
@@ -613,6 +681,7 @@ from_json = load_run_config
 
 __all__ = [
     "GuardianPoint",
+    "ClampSegment",
     "DoubleClamp",
     "PipeInstance",
     "RunConfig",

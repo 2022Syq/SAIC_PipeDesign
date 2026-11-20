@@ -51,12 +51,32 @@ def test_native_mapping_matches_real_r2020_connect_control_net(start,end,ta,tb,t
         native_connect_definition(spline)
 
 
-def test_v3_export_independently_checks_native_hose_and_immutable_reference():
+def test_v3_export_accepts_shape_distant_from_guide_or_without_old_guide():
     route = valid_route()
+    route["segments"][2]["reference_segments"] = [{"type": "line", "start": [0, 0, 0], "end": [100, 100, 0]}]
     validate_catia_route_geometry(route)
     route["segments"][2].pop("reference_segments")
-    with pytest.raises(ValueError, match="基准几何"):
+    validate_catia_route_geometry(route)
+
+
+def test_v3_export_blocks_nominal_100_mm_even_with_saved_passing_report():
+    route = valid_route()
+    spline = catia_quintic([0, 0, 0], [100, 0, 0], [1, 0, 0], [1, 0, 0],
+                           fit_report={"length_mm": 105., "valid": True})
+    route["segments"][2] = spline
+    route["component_segments"][2]["segments"] = [spline]
+    route["segments"][3].update(start=[100, 0, 0], end=[130, 0, 0])
+    route["segments"][4].update(start=[130, 0, 0], end=[180, 0, 0])
+    with pytest.raises(ValueError, match="严格大于 100"):
         validate_catia_route_geometry(route)
+
+
+def test_native_readback_certifies_curvature_with_sleeves_perpendicular_to_chord():
+    curve = catia_quintic([0., 0., 0.], [200., 0., 0.], [0., 1., 0.], [0., -1., 0.], (1.6, 1.6))
+    report = curvature_with_control_uncertainty(curve, 15., 1e-7)
+    assert report["valid"]
+    assert report["minimum_speed_lower_mm_per_u"] > 0.
+    assert report["minimum_radius_lower_bound_mm"] > 45.
 
 
 def test_v3_export_rejects_unchecked_environment_even_when_warnings_allowed(tmp_path):

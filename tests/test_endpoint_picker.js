@@ -15,8 +15,8 @@ function node(id){
 }
 const scope={assert,console,$:node,clone:obj=>JSON.parse(JSON.stringify(obj)),
   state:{stage:"configure",pipes:[],specs:[{id:"metal_9",label:"9 mm"}],spec_parameter_templates:{
-    metal_9:[{label:"test",actual:9},{label:"固定挂点",actual:"无"},{label:"实体外缘净距要求",actual:0,actual_key:"required_clearance"}],
-    metal_12:[{label:"test",actual:12},{label:"固定挂点",actual:"无"},{label:"实体外缘净距要求",actual:0,actual_key:"required_clearance"}]}},
+    metal_9:[{label:"test",actual:9},{label:"固定卡扣",actual:"无"},{label:"实体外缘净距要求",actual:0,actual_key:"required_clearance"}],
+    metal_12:[{label:"test",actual:12},{label:"固定卡扣",actual:"无"},{label:"实体外缘净距要求",actual:0,actual_key:"required_clearance"}]}},
   inspected:0,busy:false,modelReady:true,partDrafts:new Map(),status:"",
   setStatus(message){scope.status=message;},schedule(){},renderList(){},renderParameters(){},renderControls(){},
   project:p=>p,element:(_tag,text)=>makeNode(text),document:{querySelectorAll:()=>[]},dot:(a,b)=>a.reduce((sum,n,i)=>sum+n*b[i],0)};
@@ -30,17 +30,17 @@ vm.runInContext(`
     {id:'same-coordinate',name:'同坐标',kind:'point',point:[0,0,0]},
     {id:'line',name:'直线',kind:'line',point:[0,0,0],direction:[0,-1,0]}
   ],pipes:[
-    {pipe_id:'A',pipe_spec:'metal_9',enabled:true,start_id:null,goal_id:null,start_direction:null,goal_direction:null,config:{required_clearance:2,required_hangers:[{name:'挂点甲',point:[50,0,0]}]}},
+    {pipe_id:'A',pipe_spec:'metal_9',enabled:true,start_id:null,goal_id:null,start_direction:null,goal_direction:null,clamp_segments:[{id:'first',name:'卡扣甲',entry_id:'a',exit_id:'b'}],config:{required_clearance:2}},
     {pipe_id:'B',pipe_spec:'metal_9',enabled:false,start_id:null,goal_id:null,start_direction:null,goal_direction:null,config:{}}
   ]};
   endpointDisplayPipes();
   assert.equal(state.pipes[0].start,null);
   assert.equal(state.pipes[0].parameters[0].actual,9);
   const readActual=label=>state.pipes[0].parameters.find(row=>row.label===label).actual;
-  assert.equal(readActual('固定挂点'),'挂点甲');assert.equal(readActual('实体外缘净距要求'),2);
+  assert.equal(readActual('固定卡扣'),'卡扣甲');assert.equal(readActual('实体外缘净距要求'),2);
   endpointDraft.pipes[0].pipe_spec='metal_12';endpointDisplayPipes();
   assert.equal(state.pipes[0].parameters[0].actual,12);
-  assert.equal(readActual('固定挂点'),'挂点甲');assert.equal(readActual('实体外缘净距要求'),2,'changing spec keeps legacy clearance');
+  assert.equal(readActual('固定卡扣'),'卡扣甲');assert.equal(readActual('实体外缘净距要求'),2,'changing spec keeps legacy clearance');
   endpointDraft.pipes[0].config.engineering_parameters={required_clearance:4};endpointDisplayPipes();
   assert.equal(readActual('实体外缘净距要求'),4,'explicit engineering override takes precedence');
   assert.equal(state.spec_parameter_templates.metal_9[1].actual,'无','shared templates remain unchanged');

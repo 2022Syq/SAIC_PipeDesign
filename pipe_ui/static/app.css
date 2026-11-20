@@ -157,7 +157,16 @@ details summary { font-size: 12px; color: #385f58; cursor: pointer; line-height:
 .pick-info { position: absolute; left: 24px; bottom: 57px; background: #fff8e9; border: 1px solid #daceb0; padding: 9px 13px; border-radius: 5px; font-size: 12px; color: #71551b; pointer-events: none; }
 #modelStatus { position: absolute; top: 90px; left: 25px; font-size: 12px; color: #496461; pointer-events: none; max-width: 80%; overflow-wrap: anywhere; }
 .empty-hint { position: absolute; top: 45%; left: 15%; width: 70%; text-align: center; color: #526965; font-size: 13px; pointer-events: none; }
-footer { height: 36px; padding: 0 20px; display: flex; align-items: center; gap: 9px; border-top: 1px solid var(--line); font-size: 12px; color: #496461; background: #fff; }
+footer { padding: 0 20px; border-top: 1px solid var(--line); font-size: 12px; color: #496461; background: #fff; }
+.status-line { display: flex; align-items: center; gap: 9px; height: 36px; }
+#taskProgress { padding-top: 9px; }
+.task-line { display: flex; align-items: baseline; gap: 12px; }
+#taskTitle,#taskPercent,#taskElapsed { flex-shrink: 0; }
+#taskStage { flex: 1; overflow-wrap: anywhere; }
+#taskElapsed,#taskPercent { font-variant-numeric: tabular-nums; }
+#taskBar { display: block; width: 100%; height: 8px; margin-top: 5px; accent-color: var(--accent); }
+#taskProgress[data-outcome="error"] #taskBar { accent-color: #a24d35; }
+#taskProgress[data-outcome="cancelled"] #taskBar { accent-color: #7a807f; }
 #status { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #indicator { width: 6px; height: 6px; flex-shrink: 0; background: #3f7d69; border-radius: 50%; }
 #indicator.busy { background: #9e7626; animation: pulse 1.4s infinite; }

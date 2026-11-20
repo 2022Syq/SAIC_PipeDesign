@@ -65,8 +65,8 @@ def test_costs_use_exact_nonoverlapping_components_and_immutable_price_snapshot(
     prices["quantities"]={"A":{"weld":0,"assembly":2}}
     report=build_costs([route],RunConfig((pipe,)),prices)
     assert sum(r["length_mm"] for r in report["materials"])==pytest.approx(600)
-    assert sum(r["length_mm"] for r in report["materials"] if r["kind"]=="aluminum")==440
-    assert report["total"]==33.42
+    assert sum(r["length_mm"] for r in report["materials"] if r["kind"]=="aluminum")==439
+    assert report["total"]==33.44
     prices["rows"][0]["price"]=999
     assert report["price_snapshot"]["rows"][0]["price"]==18
     assert report["price_version"]!=build_costs([route],RunConfig((pipe,)),prices)["price_version"]

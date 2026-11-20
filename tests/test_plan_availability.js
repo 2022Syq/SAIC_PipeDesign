@@ -10,7 +10,7 @@ for(const file of ["endpoint-picker.js","hanger-picker.js"])vm.runInContext(fs.r
 const app=fs.readFileSync(path.join(root,"pipe_ui/static/app.js"),"utf8");
 vm.runInContext(app.slice(app.indexOf("function renderPartControls("),app.indexOf("function renderPartPanel(")),scope);
 vm.runInContext(`
-  endpointDraft={pipes:[{pipe_id:'PIPE_01',enabled:true,hanger_state:'none'}],candidates:[]};
+  endpointDraft={pipes:[{pipe_id:'PIPE_01',enabled:true,clamp_segments:[]}],candidates:[]};
   state.environment_parts=Array.from({length:9},(_,i)=>({id:String(i+1),label:'Sphere_'+String(i+1).padStart(2,'0'),status:i===1?'error':'ready'}));
   endpointControls();
   assert.equal($('plan').disabled,true,'one failed obstacle continues to block planning');
@@ -32,9 +32,9 @@ vm.runInContext(`
   currentPart().status='ready';modelReady=true;endpointControls();renderPartControls();
   assert.equal($('plan').disabled,false);assert.equal($('planBlocker').hidden,true);assert.equal($('plan').title,'');
   assert.equal($('updatePart').disabled,false);
-  endpointDraft.pipes[0].hanger_state='unset';endpointControls();
-  assert.equal($('plan').disabled,true);assert.match($('planBlocker').textContent,/PIPE_01.*挂点未确认/);
-  endpointDraft.pipes[0].hanger_state='none';partDrafts.set('2',{mode:'hard'});endpointControls();
+  endpointDraft.pipes[0].clamp_segments=[{id:'c1',name:'卡扣1',entry_id:null,exit_id:null}];endpointControls();
+  assert.equal($('plan').disabled,true);assert.match($('planBlocker').textContent,/PIPE_01.*卡扣1 缺少 A 入口/);
+  endpointDraft.pipes[0].clamp_segments=[];partDrafts.set('2',{mode:'hard'});endpointControls();
   assert.equal($('plan').disabled,true);assert.match($('planBlocker').textContent,/1 个环境零件的约束未保存/);
   partDrafts.clear();endpointDraft.pipes[0].enabled=false;endpointControls();
   assert.equal($('plan').disabled,true);assert.match($('planBlocker').textContent,/勾选至少一根/);

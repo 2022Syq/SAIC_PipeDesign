@@ -9,8 +9,8 @@ function persistEditDraft(){
 function offerDraftRecovery(){const key=draftKey();$("draftRecovery").hidden=!!pending||!key||!localStorage.getItem(key);}
 function identifyWaypoint(hit){
   const route=state.routes[hit.index], points=[...(route.editor_waypoints||[]),...(pending?.points||[])];
-  const near=points.find(p=>Math.abs(p.station-hit.station)<5);
-  return near?{...hit,station:near.station,point:at(route.path,near.station),waypointId:near.id}:hit;
+  const near=points.find(p=>Math.abs(p.station-hit.station)<5&&(!hit.hoseRole||p.hose_role===hit.hoseRole));
+  return near?{...hit,station:near.station,point:at(route.path,near.station),waypointId:near.id,hoseRole:near.hose_role}:hit;
 }
 function draftPoint(hit){
   return pending?.points?.find(p=>p.id===hit.waypointId)?.point||state.routes[selected]?.editor_waypoints?.find(p=>p.id===hit.waypointId)?.point||hit.point;
@@ -18,15 +18,19 @@ function draftPoint(hit){
 function commitDrag(delta){
   editUndo.push(pending?structuredClone(pending):null);
   const route=state.routes[selected], id=picked.waypointId||crypto.randomUUID(), target=add(draftPoint(picked),delta);
-  const draft=pending?.kind==="batch"?structuredClone(pending):{kind:"batch",points:[],remove_ids:[]};
+  const draft=pending?structuredClone(pending):{kind:picked.hoseRole?"hose":"batch"};
+  draft.points||=[];draft.remove_ids||=[];
   draft.points=draft.points.filter(p=>p.id!==id);
-  draft.points.push({id,station:picked.station,point:target});
+  draft.points.push({id,station:picked.station,point:target,...(picked.hoseRole?{hose_role:picked.hoseRole}:{})});
   draft.remove_ids=draft.remove_ids.filter(key=>key!==id);
   pending=draft;picked.waypointId=id;updateBatchPreview();
 }
 function updateBatchPreview(){
-  if(pending?.kind==="hose")return;
   preview=null;previewComponents=null;
+  if(pending?.kind==="hose"&&pending.center!==undefined){
+    const route=state.routes[selected];
+    previewComponents=makePreviewComponents(route,route.path,displayedHose());
+  }
 }
 function visibleWaypoints(){
   const map=new Map((state.routes[selected]?.editor_waypoints||[]).map(p=>[p.id,p]));
@@ -38,29 +42,35 @@ function drawWaypoints(){if(state.stage!=="edit")return;for(const p of visibleWa
 function renderWaypointList(){
   const box=$("waypointList");box.replaceChildren();
   visibleWaypoints().forEach((p,i)=>{
-    const row=element("div",undefined,"waypoint-row"),choose=element("button",`途径点 ${i+1} · ${p.point.map(v=>v.toFixed(1)).join(", ")}`),remove=element("button","删除");
+    const label={start:"胶管起端",end:"胶管末端",body:"胶管管身"}[p.hose_role]||"途径点";
+    const row=element("div",undefined,"waypoint-row"),choose=element("button",`${label} ${i+1} · ${p.point.map(v=>v.toFixed(1)).join(", ")}`),remove=element("button","删除");
     choose.disabled=remove.disabled=busy;
-    choose.onclick=()=>{picked={station:p.station,point:at(state.routes[selected].path,p.station),waypointId:p.id,index:selected};schedule();};
-    remove.onclick=()=>{editUndo.push(pending?structuredClone(pending):null);pending=pending?.kind==="batch"?pending:{kind:"batch",points:[],remove_ids:[]};pending.points=pending.points.filter(q=>q.id!==p.id);if(state.routes[selected].editor_waypoints.some(q=>q.id===p.id))pending.remove_ids.push(p.id);picked=null;updateBatchPreview();persistEditDraft();renderControls();schedule();};
+    if(pending?.kind==="hose"&&!p.hose_role)choose.disabled=remove.disabled=true;
+    choose.onclick=()=>{setEditMode(p.hose_role?"hoseXyz":"route");picked={station:p.station,point:at(state.routes[selected].path,p.station),waypointId:p.id,hoseRole:p.hose_role,index:selected};renderControls();schedule();};
+    remove.onclick=()=>{editUndo.push(pending?structuredClone(pending):null);pending||={kind:p.hose_role?"hose":"batch"};pending.points=(pending.points||[]).filter(q=>q.id!==p.id);pending.remove_ids||=[];if(state.routes[selected].editor_waypoints.some(q=>q.id===p.id))pending.remove_ids.push(p.id);picked=null;updateBatchPreview();persistEditDraft();renderControls();schedule();};
     row.append(choose,remove);box.append(row);
   });
 }
-function candidateComponents(index){const c=state.optimization_candidate;return c&&$("showCandidate").checked&&c.route.pipe_id===state.routes[index].pipe_id?c.route.components:null;}
-function optimizationDraft(){return pending?.kind==="batch"?pending:null;}
+function candidateComponents(index){const c=state.optimization_candidate;return c&&candidateMatchesDraft()&&$("showCandidate").checked&&c.route.pipe_id===state.routes[index].pipe_id?c.route.components:null;}
+function optimizationDraft(){return ["batch","hose"].includes(pending?.kind)?pending:null;}
 function candidateMatchesDraft(){try{const edit=state.optimization_candidate?.source_edit;return edit?JSON.stringify(edit)===JSON.stringify(optimizationDraft()):!pending;}catch{return false;}}
 function renderV24Controls(){
   const route=state.routes[selected],key=route?route.pipe_id+":"+route.route_version:"";
   if(key!==lastEditPipe&&!pending){lastEditPipe=key;offerDraftRecovery();}
   $("undoEdit").disabled=busy||!editUndo.length;
   $("optimizationPanel").hidden=state.stage!=="edit"||!!state.legacy_readonly;
-  $("optimizeRoute").disabled=busy||!!state.legacy_readonly||!!state.environment_dirty||(!!pending&&pending.kind!=="batch")||!(route?.editor_waypoints?.length||pending?.points?.length);
+  $("optimizeRoute").disabled=busy||!!state.legacy_readonly||!!state.environment_dirty||!(route?.editor_waypoints?.length||pending?.points?.length||pending?.kind==="hose"||pending?.remove_ids?.length);
   $("cancelOptimization").hidden=!(busy&&activeAction==="optimize");
   $("optimizationCandidate").hidden=!state.optimization_candidate;
   $("acceptOptimization").disabled=busy||!candidateMatchesDraft();$("discardOptimization").disabled=busy;
   const report=state.optimization_candidate?.report;
-  if(report){
+  if(report?.method==="local_hose_replan"){
+    const a=report.before_hose,b=report.after_hose;
+    $("optimizationSummary").textContent=`${report.stage} · 胶管真实弧长 ${a.length_mm.toFixed(2)} → ${b.length_mm.toFixed(2)} mm · 余量 ${a.slack_mm?.toFixed(2)??"—"} → ${b.slack_mm.toFixed(2)} mm · 途径点最大误差 ${report.waypoint_max_error_mm.toFixed(3)} mm。${report.slack_preferred&&b.slack_mm<35?` 距推荐余量 35 mm 还差 ${(35-b.slack_mm).toFixed(2)} mm。`:""}`;
+  }else if(report){
     const warnings=(report.warnings_after||[]).slice(0,3).join("；");
     $("optimizationSummary").textContent=`原路线 ${report.before_length_mm.toFixed(1)} mm / ${report.before_bends} 弯 → 候选 ${report.after_length_mm.toFixed(1)} mm / ${report.after_bends} 弯；途径点最大误差 ${report.waypoint_max_error_mm.toFixed(3)} mm（上限 0.1 mm）；胶管中心沿线比例 ${(report.before_hose_ratio*100).toFixed(1)}% → ${(report.after_hose_ratio*100).toFixed(1)}%；${report.stage}，用时 ${report.elapsed_seconds.toFixed(1)} 秒；${report.all_warnings_after_count} 项提醒${warnings?"："+warnings:""}`;
+    if(report.before_hose&&report.after_hose)$("optimizationSummary").textContent+=` 胶管弧长 ${report.before_hose.length_mm.toFixed(2)} → ${report.after_hose.length_mm.toFixed(2)} mm，余量 ${report.before_hose.slack_mm?.toFixed(2)??"—"} → ${report.after_hose.slack_mm?.toFixed(2)??"—"} mm。`;
   }
   $("costPreview").disabled=busy;$("downloadCosts").disabled=busy||!state.routes.length||!!pending;
   renderWaypointList();
@@ -84,7 +94,7 @@ function renderQuantityEditor(){
 }
 function bindV24Controls(){
   $("undoEdit").onclick=()=>{if(!editUndo.length)return;pending=editUndo.pop();picked=null;updateBatchPreview();clearEditStorage();persistEditDraft();renderControls();schedule();};
-  $("restoreEditDraft").onclick=()=>{try{const data=JSON.parse(localStorage.getItem(draftKey()));pending=data.pending;editUndo=data.undo||[];updateBatchPreview();$("draftRecovery").hidden=true;renderControls();schedule();}catch(error){setStatus("草稿恢复失败："+error.message,"error");}};
+  $("restoreEditDraft").onclick=()=>{try{const data=JSON.parse(localStorage.getItem(draftKey()));pending=data.pending;editUndo=data.undo||[];if(pending?.kind==="hose")setEditMode(pending.center===undefined?"hoseXyz":"hose");updateBatchPreview();$("draftRecovery").hidden=true;renderControls();schedule();}catch(error){setStatus("草稿恢复失败："+error.message,"error");}};
   $("dropEditDraft").onclick=()=>{clearEditStorage();offerDraftRecovery();};
   $("optimizeRoute").onclick=()=>{try{job("optimize",{pipe_id:state.routes[selected].pipe_id,edit:optimizationDraft()},"正在全线重新规划，原路线保持，可随时取消…");}catch(error){setStatus(error.message,"error");}};
   $("cancelOptimization").onclick=()=>request("/api/cancel_optimization",{}).catch(error=>setStatus(error.message,"error"));

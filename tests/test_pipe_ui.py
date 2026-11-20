@@ -49,6 +49,19 @@ def curved_hose_pipe(model=None):
 
 
 class PipeUiTests(unittest.TestCase):
+    def test_hose_installation_slack_is_an_optional_per_pipe_preference(self):
+        pipe, _ = straight_pipe()
+        other, _ = straight_pipe("B")
+        config = RunConfig((pipe, other))
+        selections = {"A": "metal_9", "B": "metal_9"}
+        result = with_specs(config, selections, {"A": {"hose_slack_preferred": True}})
+        choices = [next(row for row in parameter_rows(p) if row["actual_key"] == "hose_slack_preferred")
+                   for p in result.pipes]
+        self.assertEqual([row["actual"] for row in choices], [True, False])
+        self.assertEqual(choices[0]["input_type"], "checkbox")
+        with self.assertRaisesRegex(ValueError, "开或关"):
+            with_specs(config, selections, {"A": {"hose_slack_preferred": "false"}})
+
     def test_catpart_model_imports_as_one_whole_environment_object(self):
         from pipe_ui.app import Workbench
         app = Workbench.__new__(Workbench)
@@ -198,6 +211,41 @@ class PipeUiTests(unittest.TestCase):
             app.update_planning_progress(path)
             self.assertEqual(app.job["progress"]["completed"], 1)
 
+    def test_failed_plan_names_only_affected_pipes_and_the_failure_stage(self):
+        from pipe_ui.app import Workbench, write_json
+        complete = {"pipe_id": "PIPE_01", "segments": [{"type": "line"}]}
+        pipe = straight_pipe("PIPE_02")[0]
+        config = with_specs(RunConfig((pipe,)), {pipe.pipe_id: pipe.pipe_spec},
+                            {pipe.pipe_id: {"sleeve_axis_clearance_minimum": 73.0}})
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = Path(directory)
+            Workbench._require_editable_plan([complete], run_dir, config)
+            write_json(run_dir / "manifest.json", {"pipes": [
+                {"pipe_id": "PIPE_02", "failed_candidates": [
+                    {"stage": "engineering", "reason": "old; hose_candidate_rejections={'铝套所在区间不是直线': 144}"},
+                    {"stage": "engineering", "reason": "old; hose_candidate_rejections={}"},
+                    {"stage": "engineering", "hose_candidate_rejections": {"aluminum_sleeve_axis_clearance": 81}},
+                    {"stage": "engineering", "hose_candidate_rejections": {
+                        "aluminum_sleeve_axis_clearance": 90, "aluminum_sleeve_back_length": 65}},
+                    {"name": "candidate_5", "stage": "engineering", "reason": "candidate_5: 挂点顺序不符"}]},
+                {"pipe_id": "PIPE_04", "blocking_reasons": ["inter_pipe_conflict"]}]})
+            routes = [complete, {"pipe_id": "PIPE_02", "segments": [{"type": "line"}],
+                                 "diagnostic_only": True, "engineering_fallback_reason": "铝套所在区间不是直线"},
+                      {"pipe_id": "PIPE_03", "segments": [], "reason": "指定挂点不可达"},
+                      {"pipe_id": "PIPE_04", "diagnostic_only": True}]
+            with self.assertRaises(ValueError) as failure:
+                Workbench._require_editable_plan(routes, run_dir, config)
+            message = str(failure.exception)
+            self.assertNotIn("PIPE_01", message)
+            self.assertIn("PIPE_02 工程曲线重建失败：铝套所在区间不是直线", message)
+            self.assertEqual(message.count("铝套轴线净距低于 73 mm"), 1)
+            self.assertIn("铝套背部直线不足", message)
+            self.assertIn("挂点顺序不符", message)
+            self.assertNotIn("hose_candidate_rejections", message)
+            self.assertIn("PIPE_03 引导路径规划失败：指定挂点不可达", message)
+            self.assertIn("PIPE_04 工程校核失败：管间净距不足", message)
+            self.assertIn(str(run_dir), message)
+
     def test_step_navigation_preserves_completed_geometry_and_collision_context(self):
         from pipe_ui.app import Workbench, read_json
         pipe, route = straight_pipe(guardian=True)
@@ -264,7 +312,7 @@ class PipeUiTests(unittest.TestCase):
             self.assertEqual(app.space_path, "original-space.json")
             self.assertEqual(app.routes[0]["segments"], route["segments"])
 
-    def test_importing_one_configured_pipe_keeps_its_binding(self):
+    def test_importing_old_single_hanger_keeps_it_as_a_candidate(self):
         from pipe_ui.app import Workbench
         pipes = [straight_pipe("PIPE_01", guardian=True)[0]]
         pipes.extend(straight_pipe(f"PIPE_0{index}", y=index * 50)[0] for index in range(2, 5))
@@ -289,10 +337,12 @@ class PipeUiTests(unittest.TestCase):
                 patch("pipe_ui.app.measure_sources", return_value=points):
             app.do_import_catia({"sources": [{"document": "product.CATPart"}]})
         self.assertEqual([pipe.pipe_id for pipe in app.config.pipes], ["PIPE_01"])
-        self.assertEqual(app.config.pipes[0].required_hangers[0].name, "GUADIAN_01#1")
-        self.assertEqual(app.config.pipes[0].required_hangers[0].point, (310.0, 0.0, 0.0))
+        self.assertEqual(app.config.pipes[0].required_hangers, ())
+        self.assertEqual(app.config.pipes[0].clamp_segments, ())
+        candidate = next(p for p in app.endpoint_draft["candidates"] if p["name"] == "GUADIAN_01#1")
+        self.assertEqual(candidate["point"], [310., 0., 0.])
 
-    def test_importing_one_configured_pipe_rejects_unbound_guardian(self):
+    def test_importing_unbound_named_point_does_not_assign_a_clamp(self):
         from pipe_ui.app import Workbench
         pipe = straight_pipe("PIPE_01", guardian=True)[0]
         other = straight_pipe("PIPE_02", y=50)[0]
@@ -312,10 +362,12 @@ class PipeUiTests(unittest.TestCase):
             }],
             "guardians": [{"name": "GUADIAN_99#1", "point": [310, 0, 0]}],
         }
-        with patch("pipe_ui.app.measure_sources", return_value=points):
-            with self.assertRaisesRegex(ValueError, "没有明确的管路归属"):
-                app.do_import_catia({"sources": [{"document": "product.CATPart"}]})
-        self.assertEqual([item.pipe_id for item in app.config.pipes], ["PIPE_01", "PIPE_02"])
+        with tempfile.TemporaryDirectory() as directory, patch("pipe_ui.app.OUTPUT", Path(directory)), \
+                patch("pipe_ui.app.measure_sources", return_value=points):
+            app.do_import_catia({"sources": [{"document": "product.CATPart"}]})
+        self.assertEqual([item.pipe_id for item in app.config.pipes], ["PIPE_01"])
+        self.assertEqual(app.config.pipes[0].clamp_segments, ())
+        self.assertIn("GUADIAN_99#1", [p["name"] for p in app.endpoint_draft["candidates"]])
 
     def test_step_three_is_unavailable_before_any_completed_result(self):
         from pipe_ui.app import Workbench
@@ -404,8 +456,9 @@ class PipeUiTests(unittest.TestCase):
         self.assertEqual(route,original)
         self.assertTrue(changed["formal_valid"] and changed["exportable"])
         parts=[p for p in changed["component_segments"] if p["kind"]!="aluminum"]
-        self.assertEqual([(p["kind"],p["start_s"],p["end_s"]) for p in parts],
-                         [("sleeve",310,340),("hose",340,460),("sleeve",460,490)])
+        self.assertEqual([p["kind"] for p in parts], ["sleeve","hose","sleeve"])
+        np.testing.assert_allclose([(p["start_s"],p["end_s"]) for p in parts],
+                                   [(310,340),(340,460),(460,490)], atol=1e-8, rtol=0)
         self.assertTrue(all(s["type"]=="line" for c in parts if c["kind"]=="sleeve" for s in c["segments"]))
         np.testing.assert_allclose(parts[-1]["segments"][0]["start"],[460,0,0],atol=1e-9)
         np.testing.assert_allclose(parts[-1]["segments"][0]["end"],[490,0,0],atol=1e-9)

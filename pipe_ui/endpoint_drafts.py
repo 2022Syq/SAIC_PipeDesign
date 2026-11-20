@@ -10,8 +10,8 @@ from dataclasses import asdict
 import math
 from collections.abc import Mapping
 
-from pipe_config import RunConfig, spec_outer_radius
-from .hanger_drafts import normalize_hangers, require_clamp_hangers, require_hangers
+from pipe_config import DoubleClamp, RunConfig, spec_outer_radius
+from .hanger_drafts import PORTS, normalize_clamps, require_clamps
 
 
 _ENDS = (("start", "起点"), ("goal", "终点"))
@@ -83,6 +83,30 @@ def _two_point_direction(direction, identity, candidates, end, label):
                      vector=[sign * v for v in _unit(delta, f"{label}方向")])
 
 
+def _explicit_pairs(clamps):
+    """An old single-point link carries no information about the new two ports."""
+    pairs = []
+    for clamp in clamps:
+        _object(clamp, "双管夹")
+        if clamp.get("clamp_a") is not None or clamp.get("clamp_b") is not None:
+            pairs.append(clamp)
+    return pairs
+
+
+def read_workbench_config(value):
+    """Read old project configurations even when their old guardian links have gone."""
+    return RunConfig.from_dict({**value, "double_clamps": _explicit_pairs(value.get("double_clamps") or [])})
+
+
+def migrate_workbench_config(config):
+    """Drop retired single-point constraints before running workbench geometry checks."""
+    pipes = [asdict(pipe) for pipe in config.pipes]
+    for pipe in pipes:
+        pipe["required_hangers"] = []
+    return read_workbench_config({**config.metadata, "pipes": pipes,
+                                  "double_clamps": [asdict(pair) for pair in config.double_clamps]})
+
+
 def from_config(config: RunConfig | None) -> dict:
     """Keep old configurations editable without requiring a CATIA rescan."""
     draft = {"source": None, "candidates": [], "pipes": [],
@@ -90,7 +114,7 @@ def from_config(config: RunConfig | None) -> dict:
     if config is None:
         return draft
     draft["metadata"] = copy.deepcopy(dict(config.metadata))
-    draft["double_clamps"] = [asdict(clamp) for clamp in config.double_clamps]
+    draft["double_clamps"] = _explicit_pairs([asdict(clamp) for clamp in config.double_clamps])
     for pipe in config.pipes:
         row = {"pipe_id": pipe.pipe_id, "pipe_spec": pipe.pipe_spec,
                "enabled": True, "config": asdict(pipe)}
@@ -105,7 +129,7 @@ def from_config(config: RunConfig | None) -> dict:
             row[f"{end}_id"] = identity
             row[f"{end}_direction"] = {"mode": "legacy", "vector": _unit(
                 [b - a for a, b in zip(point, reference)], f"{pipe.pipe_id} {label}方向")}
-        normalize_hangers(row, {item["id"]: item for item in draft["candidates"]}, draft["candidates"])
+        normalize_clamps(row, {item["id"]: item for item in draft["candidates"]}, draft["candidates"])
         draft["pipes"].append(row)
     return draft
 
@@ -121,7 +145,7 @@ def validate_draft(value) -> dict:
         _object(draft["source"], "参考来源")
     draft.setdefault("source", None)
     draft["metadata"] = dict(_object(draft.get("metadata", {}), "工程信息"))
-    draft["double_clamps"] = list(_array(draft.get("double_clamps", []), "双管夹"))
+    draft["double_clamps"] = _explicit_pairs(_array(draft.get("double_clamps", []), "双管夹"))
     candidates = {}
     draft["candidates"] = list(_array(draft.get("candidates", []), "候选点线"))
     for item in draft["candidates"]:
@@ -155,7 +179,7 @@ def validate_draft(value) -> dict:
         if not isinstance(row["enabled"], bool):
             raise ValueError(f"{pipe_id} 参与规划状态格式无效")
         row["config"] = dict(_object(row.get("config", {}), f"{pipe_id} 工程参数"))
-        normalize_hangers(row, candidates, draft["candidates"])
+        normalize_clamps(row, candidates, draft["candidates"])
         for end, label in _ENDS:
             identity = row.setdefault(f"{end}_id", None)
             if identity is not None:
@@ -185,6 +209,17 @@ def validate_draft(value) -> dict:
                 if abs(abs(_dot(direction["vector"], line["direction"])) - 1.) > 1e-8:
                     raise ValueError(f"{pipe_id} {label}方向与所选直线不一致，请重新选择方向")
                 direction["line_id"] = line_id
+    segments_by_pipe = {row["pipe_id"]: {segment["id"] for segment in row["clamp_segments"]}
+                        for row in draft["pipes"]}
+    paired = set()
+    for raw_pair in draft["double_clamps"]:
+        pair = DoubleClamp.from_dict(raw_pair)
+        for pipe_id, segment_id in ((pair.pipe_a, pair.clamp_a), (pair.pipe_b, pair.clamp_b)):
+            if segment_id not in segments_by_pipe.get(pipe_id, set()):
+                raise ValueError(f"双管夹 {pair.name} 引用的 {pipe_id} 卡扣 {segment_id} 不存在")
+            if (pipe_id, segment_id) in paired:
+                raise ValueError(f"{pipe_id} 卡扣 {segment_id} 已绑定其他双管夹")
+            paired.add((pipe_id, segment_id))
     return draft
 
 
@@ -231,12 +266,11 @@ def build_config(value) -> RunConfig:
             pipe[f"{end}_dir"] = _auxiliary_point(base, end, candidate["point"], direction["vector"])
         if math.dist(pipe["start"], pipe["goal"]) <= 1e-9:
             raise ValueError(f"{pipe_id}：起点与终点坐标重合，请选择不同位置")
-        require_hangers(row, candidates)
+        require_clamps(row, candidates)
         pipes.append(pipe)
     enabled_ids = {row["pipe_id"] for row in enabled}
     clamps = [copy.deepcopy(c) for c in draft["double_clamps"]
               if c.get("pipe_a") in enabled_ids and c.get("pipe_b") in enabled_ids]
-    require_clamp_hangers(pipes, clamps)
     return RunConfig.from_dict({**draft["metadata"], "pipes": pipes, "double_clamps": clamps})
 
 
@@ -254,7 +288,8 @@ def merge_candidates(value, result) -> dict:
     fresh = {item["id"]: item for item in incoming["candidates"]}
     used = set()
     for row in draft["pipes"]:
-        used.update(row["hanger_ids"])
+        for segment in row["clamp_segments"]:
+            used.update(segment[f"{port}_id"] for port, _ in PORTS if segment[f"{port}_id"])
         for end, _label in _ENDS:
             identity = row[f"{end}_id"]
             if identity:

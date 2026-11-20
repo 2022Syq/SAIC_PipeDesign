@@ -46,7 +46,7 @@ def effective_specs(core_id, cover_id, overrides=None):
             spec.update(minimum_bend_radius=3*od, recommended_bend_radius=3*od)
     tolerance = float(overrides.get("hose_fit_tolerance_mm", 1.0))
     if not math.isfinite(tolerance) or not .1 <= tolerance <= 2.0:
-        raise ValueError("胶管样条最大偏差必须在 0.1–2 mm 内")
+        raise ValueError("胶管形状偏好参考值须在 0.1–2 mm 内")
     return specs
 
 
@@ -58,11 +58,14 @@ def preflight_config(config):
             effective_specs(pipe.pipe_spec, entries[0].get("cover_spec") if entries else COVERS[pipe.pipe_spec],
                             pipe.engineering_parameters)
             for entry in entries:
-                minimum = max(100., float(entry.get("min_length_mm", 100)))
+                configured = float(entry.get("min_length_mm", entry.get("hose_length_requirement_mm", 100)))
+                if not math.isfinite(configured) or configured <= 0.:
+                    raise ValueError("胶管最小长度设置须为有限正数")
+                minimum = max(100., configured)
                 length = float(entry.get("hose_length_mm", minimum))
                 sleeve = float(entry.get("sleeve_length_mm", 30))
                 if not all(math.isfinite(v) for v in (minimum, length, sleeve)) or length + 1e-6 < minimum or sleeve <= 0:
-                    raise ValueError("胶管本体长度须不低于100 mm及配置下限，铝套长度须大于0")
+                    raise ValueError("胶管搜索起始长度须达到 100 mm 及配置下限，铝套长度须大于 0")
         except (ValueError, KeyError, TypeError) as exc:
             raise ValueError(f"{pipe.pipe_id}：{exc}") from exc
 

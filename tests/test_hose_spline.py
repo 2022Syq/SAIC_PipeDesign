@@ -44,16 +44,44 @@ class HoseSplineTests(unittest.TestCase):
         self.assertEqual(segment["degree"], 5)
         self.assertEqual(segment["catia_tensions"], [1., 1.])
 
-    def test_straight_100_mm_native_spline_and_reference_survive_refresh(self):
-        reference = [{"type": "line", "start": [0., 0., 0.], "end": [100., 0., 0.]}]
+    def test_straight_over_100_mm_native_spline_and_reference_survive_refresh(self):
+        reference = [{"type": "line", "start": [0., 0., 0.], "end": [101., 0., 0.]}]
         segment, report = spline.fit_planar_hose(reference, 15.)
         self.assertTrue(report["is_straight"])
         self.assertIsNone(report["minimum_actual_radius_mm"])
-        self.assertAlmostEqual(report["length_mm"], 100., places=8)
+        self.assertAlmostEqual(report["length_mm"], 101., places=8)
         restored, again = spline.fit_planar_hose([segment], 15.)
         self.assertEqual(restored["reference_segments"], reference)
         self.assertTrue(again["valid"])
         self.assertLess(again["max_deviation_upper_mm"], .02)
+
+    def test_length_equality_is_rejected_and_a_higher_minimum_is_preserved(self):
+        axes = ([1., 0., 0.], [1., 0., 0.], [1., 1.], 15.)
+        for distance in (100., 100.00000000000003):
+            with self.assertRaisesRegex(ValueError, "严格大于 100"):
+                spline.build_native_hose([0., 0., 0.], [distance, 0., 0.], *axes)
+        with self.assertRaisesRegex(ValueError, "105"):
+            spline.build_native_hose([0., 0., 0.], [104., 0., 0.], *axes, minimum_length=105.)
+        _, report = spline.build_native_hose([0., 0., 0.], [105., 0., 0.], *axes, minimum_length=105.)
+        self.assertTrue(report["valid"])
+        near_limit = spline.catia_quintic([0., 0., 0.], [100.000001, 0., 0.], *axes[:2])
+        self.assertTrue(spline.hose_length_report(near_limit)["valid"])
+        self.assertFalse(spline.hose_length_report(near_limit, control_error_mm=1e-5)["valid"])
+
+    def test_native_connect_can_leave_guide_to_make_slack(self):
+        guide = [{"type": "line", "start": [0., 0., 0.], "end": [120., 0., 0.]}]
+        segment, report = spline.build_native_hose(guide[0]["start"], guide[0]["end"],
+            [1., .3, 0.], [1., -.3, 0.], [1.1, 1.1], 15., reference_segments=guide)
+        self.assertTrue(report["valid"])
+        self.assertFalse(report["within_shape_preference"])
+        self.assertGreater(report["max_deviation_upper_mm"], 1.)
+        self.assertEqual(report["chord_mm"], 120.)
+        self.assertAlmostEqual(report["slack_mm"], report["length_mm"]-120.)
+        self.assertGreater(report["slack_mm"], 0.)
+        refreshed, again = spline.fit_planar_hose([segment], 15.)
+        self.assertTrue(again["valid"])
+        self.assertEqual(refreshed["control_points"], segment["control_points"])
+        self.assertEqual(refreshed["reference_segments"], guide)
 
     def test_arc_fit_preserves_endpoints_tangency_and_continuous_limits(self):
         reference = [{"type": "arc", "start": [0., 0., 0.], "end": [100., 100., 0.],

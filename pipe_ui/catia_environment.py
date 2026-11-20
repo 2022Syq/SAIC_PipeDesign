@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .environment import write_manifest
+from .progress import report
 
 
 def _value(obj: Any, *names: str, default: Any = None) -> Any:
@@ -797,6 +798,8 @@ def export_product_parts(source: str | Path, output_dir: str | Path,
         manifest_parts = []
         used_names: set[str] = set()
         for index_number, ref in enumerate(refs, start=1):
+            report(f"正在导出 {nodes[ref]['label']}", 12+24*(index_number-1)/len(refs),
+                   index_number-1, len(refs), "个装配或部件")
             product = _resolve_product_ref(root_product, ref)
             item = nodes[ref]
             stem = _safe_stem(item["label"])
@@ -817,6 +820,7 @@ def export_product_parts(source: str | Path, output_dir: str | Path,
                 "name": name,
                 "path": str(target),
             })
+        report("已导出所选环境几何", 36, len(refs), len(refs), "个装配或部件")
         write_manifest(output_dir, manifest_parts)
         return {"source": str(source), "output_dir": str(output_dir), "parts": manifest_parts}
     finally:

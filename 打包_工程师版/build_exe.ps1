@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布_v3.2"
+    [string]$PublishFolder = "发布_v3.41"
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,7 +68,7 @@ Copy-Item -LiteralPath (Join-Path $projectRoot "pipe_ui\static") -Destination (J
 
 # v3.1 ships the finalized small case as one complete, unchanged directory.
 # SkipCadData only skips the older base dataset; it does not omit this case.
-if ($PublishFolder -in @("发布_v3.1", "发布_v3.2")) {
+if ($PublishFolder -in @("发布_v3.1", "发布_v3.2", "发布_v3.4", "发布_v3.41")) {
     $caseSource = Join-Path $projectRoot "model\v3.1_九球案例"
     if (Test-Path -LiteralPath $caseSource -PathType Container) {
         $caseModelRoot = Join-Path $publishApp "model"
@@ -106,14 +106,24 @@ $readme = Join-Path $packageRoot "发布说明.md"
 if (Test-Path -LiteralPath $readme) {
     Copy-Item -LiteralPath $readme -Destination (Join-Path $publishApp "发布说明.md") -Force
 }
-foreach ($guideName in @("v2.1_使用说明.md", "v2.2_使用说明.md", "v2.4_使用说明.md", "v3_使用说明.md", "v3.1_使用说明.md")) {
+foreach ($guideName in @("使用说明.md")) {
     $versionGuide = Join-Path $packageRoot $guideName
     if (Test-Path -LiteralPath $versionGuide) {
         Copy-Item -LiteralPath $versionGuide -Destination (Join-Path $publishApp $guideName) -Force
     }
 }
-foreach ($recordName in @("v3_工艺约束补充与判定清单.md", "v3_修改清单与实施规划.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md", "v3.2_决策与实施规划.md")) {
-    Copy-Item -LiteralPath (Join-Path $projectRoot ("doc\" + $recordName)) -Destination $publishApp -Force
+$docDestination = Join-Path $publishApp "doc"
+New-Item -ItemType Directory -Path $docDestination -Force | Out-Null
+foreach ($recordName in @("项目技术说明.md", "版本与变更记录.md", "项目清理记录.md", "v3_工艺约束补充与判定清单.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md", "v3.2_决策与实施规划.md", "v3.4_胶管规划.md", "v3.41_胶管选位与验证.md")) {
+    $sourceRecord = Join-Path $projectRoot ("doc\" + $recordName)
+    $content = [IO.File]::ReadAllText($sourceRecord).Replace("../打包_工程师版/使用说明.md", "../使用说明.md")
+    [IO.File]::WriteAllText((Join-Path $docDestination $recordName), $content, [Text.UTF8Encoding]::new($false))
+}
+foreach ($referenceName in @("SAAA工艺要求-20260706.xlsx", "管路路径布置工艺约束纪要.docx")) {
+    $reference = Join-Path $projectRoot ("doc\" + $referenceName)
+    if (Test-Path -LiteralPath $reference) {
+        Copy-Item -LiteralPath $reference -Destination $docDestination -Force
+    }
 }
 
 # Keep only the reviewable publish directory; PyInstaller's intermediate

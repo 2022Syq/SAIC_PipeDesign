@@ -56,11 +56,11 @@ def test_collinear_backtracking_spline_cannot_be_silently_straightened(kind):
 @pytest.mark.parametrize('kink_at_end', [False, True])
 def test_coplanar_connected_sleeves_still_require_g1_at_each_hose_end(kink_at_end):
     if kink_at_end:
-        source = [line([-30, 0, 0], [0, 0, 0]), line([0, 0, 0], [100, 0, 0]),
-                  line([100, 0, 0], [100, 30, 0])]
+        source = [line([-30, 0, 0], [0, 0, 0]), line([0, 0, 0], [110, 0, 0]),
+                  line([110, 0, 0], [110, 30, 0])]
     else:
-        source = [line([-30, 0, 0], [0, 0, 0]), line([0, 0, 0], [0, 100, 0]),
-                  line([0, 100, 0], [0, 130, 0])]
+        source = [line([-30, 0, 0], [0, 0, 0]), line([0, 0, 0], [0, 110, 0]),
+                  line([0, 110, 0], [0, 140, 0])]
     # Each source is connected and planar; only its interface tangent fails.
     with pytest.raises(ValueError, match='端点或切向不连续'):
         construct_layout(source, component_layout(source, ['sleeve', 'hose', 'sleeve']),
@@ -84,7 +84,7 @@ def test_engineer_overrides_reach_hollow_components_and_dynamic_hose_threshold()
     specs = effective_specs('metal_9', 'hose_8DE3', overrides)
     source = [line([0., 0., 0.], [300., 0., 0.])]
     layout = build_hose_layout(300., [{'core_spec': 'metal_9', 'cover_spec': 'hose_8DE3',
-                                      'minimum_bend_radius_mm': 999.}], specs, source)
+                                      'minimum_bend_radius_mm': 999., 'hose_length_mm': 105.}], specs, source)
     result = construct_layout(source, layout, specs)
     assert result['valid']
     assert [c['kind'] for c in result['components']] == ['aluminum', 'sleeve', 'hose', 'sleeve', 'aluminum']

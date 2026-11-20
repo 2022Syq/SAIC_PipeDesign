@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -23,15 +25,18 @@ from urllib.parse import urlparse
 import webbrowser
 
 import settings
+from clamp_geometry import clamp_records, clamp_segment_report
 from pipe_config import RunConfig, load_run_config, merge_measured_points
-from .engineering import (COVERS, SADDLES, config_payload, default_hose, with_specs,
+from .engineering import (COVERS, SADDLES, RULE_NAMES, config_payload, default_hose, with_specs,
                           parameter_rows, route_view, refresh_route, hose_entry,
-                          edit_route, check_pairs)
+                          edit_route, check_pairs, require_single_hose, valid_after_edit)
 from .models import ModelStore
+from .progress import job_reporter, report
 from .environment import parts_in, write_manifest, copy_inputs, input_signature, validate_rule
-from .endpoint_drafts import from_config, validate_draft, build_config, merge_candidates
+from .endpoint_drafts import (from_config, validate_draft, build_config, merge_candidates,
+                              migrate_workbench_config, read_workbench_config)
 from .costing import default_prices, validate_prices, build_costs, route_version, export_xlsx
-from .editing import replan_route
+from .editing import hose_material_report, measured_hose, replan_hose, replan_route
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = Path(__file__).parent / "static"
@@ -54,6 +59,32 @@ def stamp():
     return datetime.now().strftime("%Y%m%d_%H%M%S_%f")
 
 
+def _engineering_failure_reason(record, fallback, pipe):
+    candidates = [c for c in record.get("failed_candidates", []) if c.get("stage") == "engineering"]
+    details = []
+    for candidate in candidates or [{"reason": fallback}]:
+        reason = candidate.get("reason", "").removeprefix(f"{candidate.get('name')}: ")
+        rules = candidate.get("hose_candidate_rejections")
+        if rules is None and "; hose_candidate_rejections=" in reason:
+            # v3.2 originally stored the Python dictionary only in the error message.
+            try:
+                rules = ast.literal_eval(reason.rsplit("; hose_candidate_rejections=", 1)[1])
+            except (SyntaxError, ValueError):
+                pass
+        if isinstance(rules, dict):
+            details.extend(rules)
+        elif reason:
+            details.append(reason)
+    labels = dict(RULE_NAMES)
+    if "aluminum_sleeve_axis_clearance" in details:
+        from main3 import make_engineering_params
+        profile = make_engineering_params(pipe)["constraint_profile"]
+        minimum = profile["sleeve_axis_clearance_minimum"]
+        labels["aluminum_sleeve_axis_clearance"] = f"铝套轴线净距低于 {minimum:g} mm"
+    messages = dict.fromkeys(labels.get(item, item) for item in details)
+    return "；".join(messages) or "未找到满足净距和工艺约束的连续圆弧路线"
+
+
 def catia_sources():
     """Enumerate point containers without opening, activating or modifying documents."""
     from main_point import (import_catia, documents_list, document_part, item_name,
@@ -70,12 +101,16 @@ def catia_sources():
                             "pipe_ids": list(groups)})
         for child in iter_child_containers(container):
             visit(document, child, path+"/"+item_name(child) if path else item_name(child))
-    for document in documents_list(caa):
+    documents = documents_list(caa)
+    for index, document in enumerate(documents):
+        report(f"正在扫描 {item_name(document)} 的点组", 12+72*index/len(documents),
+               index, len(documents), "个文档")
         part = document_part(document)
         if part is not None:
             visit(document, part, "")
     if not sources:
         raise ValueError("打开的 CATIA 零件中没有完整的管路命名点组。请打开包含 START、GOAL 及方向点的零件。")
+    report("正在整理可选点组", 90, len(documents), len(documents), "个文档")
     return sources
 
 
@@ -88,18 +123,22 @@ def measure_sources(selected):
     part = document_part(document)
     bodies = [get_hybrid_body(part, s["body"].replace("/", "\\")) for s in selected]
     spa = document.spa_workbench()
-    return {"pipes": measure_multi_route_points(part, spa, bodies),
-            "guardians": measure_named_guardian_points(part, spa, bodies),
+    report("正在测量起终点及方向点", 22)
+    pipes = measure_multi_route_points(part, spa, bodies)
+    report("正在测量命名挂点", 68)
+    return {"pipes": pipes, "guardians": measure_named_guardian_points(part, spa, bodies),
             "body": [s["body"] for s in selected]}
 
 
 class Workbench:
     def __init__(self, config_path=None, points_path=None, model_dir=None):
         OUTPUT.mkdir(parents=True, exist_ok=True)
-        self.config = load_run_config(config_path, measured=points_path) if config_path else None
+        self.config = load_run_config(config_path, measured=points_path, read_config=read_workbench_config) if config_path else None
         if self.config:
             self.config = with_specs(self.config, {p.pipe_id: p.pipe_spec for p in self.config.pipes})
         self.endpoint_draft = from_config(self.config)
+        if self.config:
+            self.config = migrate_workbench_config(self.config)
         explicit_input = config_path is not None or model_dir is not None
         self.model_dir = Path(model_dir or (settings.BASE_STEP_DIR if explicit_input else
                                            OUTPUT / "empty_projects" / stamp())).resolve()
@@ -215,6 +254,7 @@ class Workbench:
                                "start": p.start, "goal": p.goal,
                                "start_dir": p.start_dir, "goal_dir": p.goal_dir,
                                "guardians": [dict(name=g.name, point=g.point) for g in p.required_hangers],
+                               "clamp_segments": clamp_records(p.clamp_segments),
                                "engineering_parameters": dict(p.engineering_parameters),
                                "parameters": parameter_rows(p),
                                "spec_parameters": {key: parameter_rows(replace(p, pipe_spec=key)) for key in COVERS}} for p in pipes],
@@ -231,8 +271,9 @@ class Workbench:
                 raise ValueError("当前操作尚未完成")
             if args.get("revision", self.revision) != self.revision:
                 raise ValueError("页面数据已更新，请刷新后再操作")
-            self.job = {"status": "running", "message": name, "action": name, "started_at": time.time()}
-            if name == "optimize":
+            self.job = {"status": "running", "message": name, "action": name, "started_at": time.time(),
+                        "percent": 0, "scope": args.get("scope")}
+            if name == "optimize" or name == "edit" and (args.get("edit") or {}).get("kind") == "hose":
                 self.cancel_optimization.clear()
             elif name not in {"accept_optimization", "discard_optimization", "cost_export", "prices", "show_folder"}:
                 self.optimization_candidate = None
@@ -242,20 +283,36 @@ class Workbench:
     def _execute(self, name, args):
         import pythoncom
         pythoncom.CoInitialize()
+        token = job_reporter.set(self._progress)
         try:
             result = getattr(self, "do_"+name)(args)
+            if (result.get("reset_models") or name in {"add_part", "update_part"} and not result.get("cancelled")):
+                if self.models.snapshot()["items"]:
+                    result["display_dir"] = str(self.model_dir.resolve())
             with self.lock:
                 self.revision += 1
-                self.job = {"status": "done", "message": "操作完成", "result": result}
+                self.job.update(status="done", message=result.get("message", "操作完成"),
+                                result=result, finished_at=time.time())
         except Exception as exc:
             log = OUTPUT / "last_error.log"
             log.write_text(traceback.format_exc(), encoding="utf-8")
             with self.lock:
-                self.job = {"status": "error", "message": str(exc), "log": str(log)}
+                self.job.update(status="error", message=str(exc), log=str(log), finished_at=time.time(),
+                                cancelled=str(exc).startswith("已取消"))
         finally:
+            job_reporter.reset(token)
             pythoncom.CoUninitialize()
 
+    def _progress(self, message, percent, completed=None, total=None, unit=""):
+        with self.lock:
+            progress = {"message": message}
+            if total is not None:
+                progress.update(completed=completed, total=total)
+            self.job.update(progress=progress, percent=max(self.job.get("percent", 0), min(99, int(percent))),
+                            progress_unit=unit)
+
     def do_catia_sources(self, args):
+        report("正在连接 CATIA 并枚举打开的文档", 5)
         return {"sources": catia_sources()}
 
     def _draft(self):
@@ -282,8 +339,8 @@ class Workbench:
         current_rows = {row["pipe_id"]: row for row in current.get("pipes", [])}
         for row in draft.get("pipes", []):
             original = current_rows.get(row.get("pipe_id"), {})
-            row.setdefault("hanger_state", original.get("hanger_state", "unset"))
-            row.setdefault("hanger_ids", copy.deepcopy(original.get("hanger_ids", [])))
+            row.setdefault("clamp_segments", copy.deepcopy(original.get("clamp_segments", [])))
+            row.get("config", {}).pop("required_hangers", None)
         # The search domain belongs to the imported environment, not to a
         # browser's stale copy of its previous project metadata.
         domain = current.get("metadata", {}).get("planning_domain")
@@ -310,6 +367,7 @@ class Workbench:
             path = self._choose("选择参考点线文档", [("CATIA 文档", "*.CATPart *.CATProduct")])
             if not path:
                 return {"cancelled": True, "message": "已取消选择"}
+        report("正在打开参考文档并枚举装配", 8)
         return inspect_references(path)
 
     def do_reference_import(self, args):
@@ -317,17 +375,19 @@ class Workbench:
             raise ValueError("请先返回模型与规格，再读取参考点线")
         from .catia_references import read_references
         draft = self._input_draft(args)
+        report("正在核对所选参考来源", 8)
         result = read_references(args.get("path"), args.get("scope_ids", []))
         result["scope_ids"] = args.get("scope_ids", [])
+        report("正在整理测量结果并更新绑定", 90)
         self._accept_draft(merge_candidates(draft, result))
         self.point_source = result["source"]["label"]
-        report = self.endpoint_draft.get("binding_refresh", {})
-        notice = "失效绑定需重新选择，不能用于规划。" if report.get("stale") else ""
-        if report.get("legacy_retained"):
+        refresh = self.endpoint_draft.get("binding_refresh", {})
+        notice = "失效绑定需重新选择，不能用于规划。" if refresh.get("stale") else ""
+        if refresh.get("legacy_retained"):
             notice += "旧工程坐标已保留，不代表新来源已确认。"
-        return {"message": (f"已读取参考点线；绑定候选保留 {report.get('retained', 0)} 个，"
-                            f"旧工程保留 {report.get('legacy_retained', 0)} 个，"
-                            f"失效 {report.get('stale', 0)} 个；清除未使用旧候选 {report.get('removed_unused', 0)} 个。{notice}")}
+        return {"message": (f"已读取参考点线；绑定候选保留 {refresh.get('retained', 0)} 个，"
+                            f"旧工程保留 {refresh.get('legacy_retained', 0)} 个，"
+                            f"失效 {refresh.get('stale', 0)} 个；清除未使用旧候选 {refresh.get('removed_unused', 0)} 个。{notice}")}
 
     def do_update_draft(self, args):
         if self.stage != "configure":
@@ -353,6 +413,7 @@ class Workbench:
     def do_import_catia(self, args):
         if self.stage != "configure":
             raise ValueError("规划后不能更换端点，请重新导入工程")
+        report("正在连接命名点组来源", 8)
         points = measure_sources(args["sources"])
         ids = {p["pipe_id"] for p in points["pipes"]}
         configured_ids = {p.pipe_id for p in self.config.pipes} if self.config else set()
@@ -364,17 +425,6 @@ class Workbench:
                 clamp for clamp in self.config.double_clamps
                 if clamp.pipe_a in ids and clamp.pipe_b in ids
             )
-            configured_guardians = {
-                guardian.name
-                for pipe in selected_pipes
-                for guardian in pipe.required_hangers
-            }
-            measured_guardians = {
-                guardian.get("name")
-                for guardian in points["guardians"]
-            }
-            if measured_guardians.difference(configured_guardians):
-                raise ValueError("新点组包含挂点但没有明确的管路归属配置。请先提供挂点绑定，软件不会按名字猜测。")
             subset = RunConfig(
                 selected_pipes,
                 metadata=self.config.metadata,
@@ -382,14 +432,18 @@ class Workbench:
             )
             config = merge_measured_points(subset, points)
         else:
-            if points["guardians"]:
-                raise ValueError("新点组包含挂点但没有明确的管路归属配置。请先提供挂点绑定，软件不会按名字猜测。")
             config = RunConfig.from_dict({"pipes": [{**p, "pipe_spec": "metal_9",
                 "pipe_segments": [default_hose("metal_9")]} for p in points["pipes"]]})
+        report("正在整理所选管路点", 90)
         config = self._with_current_environment_domain(config)
         write_json(OUTPUT / "measured_points.json", points)
-        self.config = config
-        self.endpoint_draft = from_config(config)
+        self.config = migrate_workbench_config(config)
+        draft = from_config(self.config)
+        for index, point in enumerate(points.get("guardians", [])):
+            draft["candidates"].append({"id": f"named-group:{index}", "kind": "point",
+                "name": point["name"], "point": list(point["point"]),
+                "tree_path": f"{args['sources'][0]['document']}/{point['name']}"})
+        self.endpoint_draft = validate_draft(draft)
         self.point_source = " / ".join(dict.fromkeys(s["document"] for s in args["sources"]))
         self.routes = []
         self.space_path, self.models_by_pipe = None, {}
@@ -400,10 +454,11 @@ class Workbench:
             raise ValueError("规划后不能更换环境模型")
         path = args.get("path") or self._choose("选择环境模型", [("环境模型", "*.igs *.iges *.step *.stp *.CATPart *.CATProduct")])
         if not path:
-            return {"message": "已取消选择"}
+            return {"cancelled": True, "message": "已取消选择"}
         source = Path(path).resolve()
         if source.suffix.lower() == ".catproduct":
             from .catia_environment import inspect_product_tree
+            report("正在读取装配树", 12)
             preview = inspect_product_tree(source)
             self.pending_environment_source = source
             return {"message": "可整选 Product，或选择子 Product / CATPart；选中父节点后子项不重复导出。",
@@ -412,6 +467,7 @@ class Workbench:
         self.pending_environment_source = None
         folder = OUTPUT / "imports" / stamp()
         folder.mkdir(parents=True)
+        report("正在导入环境几何", 12)
         parts = self._import_environment_source(source, folder)
         write_manifest(folder, parts)
         self._adopt_environment(folder, parts, {}, parts[0]["name"])
@@ -432,6 +488,7 @@ class Workbench:
         folder.mkdir(parents=True)
         if source.suffix.lower() == ".catproduct":
             from .catia_environment import export_product_parts
+            report("正在读取所选装配", 8)
             result = export_product_parts(source, folder, refs)
             message = f"已导入 {len(result['parts'])} 个环境装配或部件"
         else:
@@ -484,6 +541,7 @@ class Workbench:
         draft.setdefault("metadata", {}).pop("planning_domain", None)
         if domain is not None:
             draft["metadata"]["planning_domain"] = domain
+        report("正在准备三维显示网格", 40)
         new_models = ModelStore(folder, OUTPUT / "mesh_cache")
         self.endpoint_draft = draft
         # 首次改变默认 base 时也保留旧目录。每次更新都写新目录，不覆盖
@@ -502,9 +560,10 @@ class Workbench:
             raise ValueError("请先返回模型与规格，再添加环境零件")
         path = args.get("path") or self._choose("添加环境零件", [("环境零件", "*.igs *.iges *.CATPart")])
         if not path:
-            return {"message": "已取消添加"}
+            return {"cancelled": True, "message": "已取消添加"}
         incoming = OUTPUT / "imports" / (stamp()+"_incoming")
         incoming.mkdir(parents=True)
+        report("正在导入新增环境零件", 12)
         added = self._import_environment_source(Path(path), incoming)
         original = parts_in(self.model_dir)
         if ({p["name"].lower() for p in original} & {p["name"].lower() for p in added}
@@ -527,10 +586,11 @@ class Workbench:
             raise ValueError("请选择要更新的环境零件")
         path = args.get("path") or self._choose("更新环境零件", [("环境零件", "*.igs *.iges *.CATPart")])
         if not path:
-            return {"message": "已取消更新"}
+            return {"cancelled": True, "message": "已取消更新"}
         incoming = OUTPUT / "imports" / (stamp()+"_incoming")
         incoming.mkdir(parents=True)
         refs = [part["source_ref"]] if part.get("source_ref") and Path(path).suffix.lower()==".catpart" else None
+        report("正在导入替换零件", 12)
         replacements = self._import_environment_source(Path(path), incoming, selected_refs=refs)
         if len(replacements) != 1:
             raise ValueError("当前更新必须对应一个零件，请选择该件 IGES 或含原对象的 CATPart")
@@ -576,13 +636,15 @@ class Workbench:
     def do_open_project(self, args):
         path = args.get("path") or self._choose("打开保存的管路工程或规划结果", [("管路工程", "*.json")])
         if not path:
-            return {"message": "已取消打开"}
+            return {"cancelled": True, "message": "已取消打开"}
         data = read_json(path)
         if data.get("project_kind") == "endpoint_draft" or ("pipes" in data and "config" not in data):
-            config = RunConfig.from_dict(data) if "pipes" in data else None
+            config = read_workbench_config(data) if "pipes" in data else None
             if config is not None and "model_dir" not in data:
                 config = self._with_current_environment_domain(config)
             draft = validate_draft(data["endpoint_draft"]) if config is None else from_config(config)
+            if config is not None:
+                config = migrate_workbench_config(config)
             model_dir = Path(data.get("model_dir", self.model_dir))
             if not model_dir.is_dir():
                 raise ValueError("工程环境目录不存在，请恢复环境目录后打开")
@@ -606,7 +668,7 @@ class Workbench:
             self._save_environment_rules()
             return {"message": "已打开输入草稿", "reset_models": reset_models}
         if "config" in data:
-            config = RunConfig.from_dict(data["config"])
+            config = read_workbench_config(data["config"])
             model_dir = Path(data["model_dir"])
         else:
             # Existing engineered JSON belongs to the currently selected input
@@ -614,28 +676,48 @@ class Workbench:
             if not self.config:
                 raise ValueError("请先读取对应管路点，或打开工作台保存的完整工程")
             config, model_dir = self.config, self.model_dir
+        draft = validate_draft(data["endpoint_draft"]) if "endpoint_draft" in data else from_config(config)
+        config = migrate_workbench_config(config)
         raw = data.get("routes", [])
         if data.get("environment_signature") is not None and data["environment_signature"] != input_signature(model_dir):
             raise ValueError("该工程的环境文件已被外部替换，请重新导入并规划，不能沿用旧校核结果")
         if {r.get("pipe_id") for r in raw} != {p.pipe_id for p in config.pipes}:
             raise ValueError("工程路线与已识别的管路编号不一致")
+        pipes = {p.pipe_id: p for p in config.pipes}
+        for route in raw:
+            require_single_hose(route, pipes[route["pipe_id"]])
+            # Old routes can also contain single hangers among the saved editing
+            # constraints. Keep actual editor waypoints when opening the project.
+            if not pipes[route["pipe_id"]].required_hangers:
+                route["hard_waypoints"] = []
+                route["hard_waypoint_names"] = []
+                if "ordered_waypoints" in route:
+                    route["ordered_waypoints"] = [p for p in route["ordered_waypoints"] if p.get("source") != "hanger"]
         if any(not r.get("segments") or r.get("diagnostic_only") for r in raw):
             raise ValueError("结果包含未生成工程曲线的诊断路线，不能作为完整编辑工程打开")
         space_path = data.get("space_path")
         legacy = any(r.get("constraint_version") != "v3" for r in raw)
         models_by_pipe = {} if legacy else self._load_collision_models(config, space_path)
-        pipes = {p.pipe_id: p for p in config.pipes}
         if legacy:
             updated = copy.deepcopy(raw)
             for route in updated:
                 route.update(exportable=False, formal_valid=False, legacy_readonly=True)
         else:
-            updated = [refresh_route(r, pipes[r["pipe_id"]], hose_entry(r, pipes[r["pipe_id"]]),
-                        models_by_pipe.get(r["pipe_id"])) for r in raw]
-            if any(not r["geometry_report"]["valid"] or not r["protected_waypoint_geometry"]["valid"] for r in updated):
-                raise ValueError("工程曲线与固定起终点、接口方向或挂点不一致，原工程已保留")
+            updated = []
+            for route in raw:
+                measured = measured_hose(route)
+                if measured and not measured["valid"]:
+                    viewed = copy.deepcopy(route)
+                    viewed["legacy_hose_length_mm"] = measured["length_mm"]
+                    updated.append(viewed)
+                else:
+                    pipe = pipes[route["pipe_id"]]
+                    updated.append(refresh_route(route, pipe, hose_entry(route, pipe), models_by_pipe.get(pipe.pipe_id)))
+            if any(not r["geometry_report"]["valid"] or not r["protected_waypoint_geometry"]["valid"]
+                   or (pipes[r["pipe_id"]].clamp_segments and not r.get("clamp_segment_report", {}).get("valid"))
+                   for r in updated if "legacy_hose_length_mm" not in r):
+                raise ValueError("工程曲线与固定起终点、接口方向或卡扣直段不一致，原工程已保留")
             check_pairs(updated, config)
-        draft = validate_draft(data["endpoint_draft"]) if "endpoint_draft" in data else from_config(config)
         reset_models = model_dir != self.model_dir
         if reset_models:
             self.models.close()
@@ -658,7 +740,10 @@ class Workbench:
         if "config" not in data:
             # Raw route JSON needs its matched inputs saved for later restoration.
             self.save_project(OUTPUT / "sessions" / ("opened_"+stamp()))
-        return {"message": "已打开旧规则工程，只读查看；请明确转换并完成 v3 复核后编辑或导出" if legacy else "已打开工程路线", "reset_models": reset_models}
+        message = "已打开旧规则工程，只读查看；请明确转换并完成 v3 复核后编辑或导出" if legacy else "已打开工程路线"
+        if any("legacy_hose_length_mm" in r for r in updated):
+            message += "。旧胶管弧长未超过 100 mm，已按原几何显示；请重新规划后导出"
+        return {"message": message, "reset_models": reset_models}
 
     def _legacy_routes(self):
         return bool(self.routes and any(r.get("constraint_version") != "v3" for r in self.routes))
@@ -668,10 +753,38 @@ class Workbench:
             raise ValueError("旧规则工程只读，请先点击“转换并校核 v3”；原工程不会覆盖")
 
     @staticmethod
-    def _require_valid_routes(routes):
-        failed = [r["pipe_id"] for r in routes if not r.get("formal_valid") or not r.get("exportable")]
+    def _require_valid_routes(routes, edited_pipe_id=None):
+        failed = [r["pipe_id"] for r in routes if not valid_after_edit(r, edited_pipe_id)]
         if failed:
             raise ValueError("完整硬约束校核未通过（"+"、".join(failed)+"），原路线和编辑草稿保留")
+
+    @staticmethod
+    def _require_editable_plan(routes, run_dir, config):
+        failed = [r for r in routes if not r.get("segments") or r.get("diagnostic_only")]
+        if not failed:
+            return
+        records = {r["pipe_id"]: r for r in read_json(run_dir / "manifest.json")["pipes"]}
+        pipes = {p.pipe_id: p for p in config.pipes}
+        labels = {
+            "point_conflict": "输入点净距不足", "hard_obstacle_conflict": "与硬障碍物干涉",
+            "inter_pipe_conflict": "管间净距不足", "channel_too_narrow": "通道宽度不足",
+            "double_clamp_constraint": "双管夹约束未通过",
+            "engineering_or_constraint_failure": "工程几何或工艺约束未通过",
+        }
+        details = []
+        for route in failed:
+            pipe_id = route["pipe_id"]
+            if route.get("reason"):
+                stage, reason = "引导路径规划", route["reason"]
+            elif route.get("engineering_fallback_reason"):
+                stage = "工程曲线重建"
+                reason = _engineering_failure_reason(records.get(pipe_id, {}), route["engineering_fallback_reason"], pipes[pipe_id])
+            else:
+                reasons = records.get(pipe_id, {}).get("blocking_reasons", [])
+                stage = "工程校核"
+                reason = "、".join(labels.get(code, code) for code in reasons) or "缺少可编辑的工程曲线"
+            details.append(f"{pipe_id} {stage}失败：{reason}")
+        raise ValueError("。".join(details) + f"。详细结果已保留：{run_dir}")
 
     def _save_route_replacement(self, routes, folder):
         with self.lock:
@@ -773,6 +886,7 @@ class Workbench:
     def do_plan(self, args):
         if self.stage != "configure":
             raise ValueError("请先识别管路并选择规格")
+        report("正在校核端点、环境与规格", 3)
         draft = self._input_draft(args)
         base_config = build_config(draft)
         mesh = self.models.snapshot()
@@ -818,6 +932,7 @@ class Workbench:
         write_json(part_rules_path, effective_part_rules)
         run_dir = OUTPUT / "runs" / run_id
         log_path = task_dir / "planning.log"
+        report("正在准备环境与规划空间", 8)
         with log_path.open("w", encoding="utf-8") as log:
             command = [sys.executable, "-m", "pipe_ui.plan_worker",
                 "--config", str(task_dir / "config.json"), "--model-dir", str(self.model_dir),
@@ -830,53 +945,80 @@ class Workbench:
                 env={**os.environ, "PYTHONUTF8": "1", "PYTHONUNBUFFERED": "1"},
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             while self.planning_process.poll() is None:
-                self.update_planning_progress(run_dir / "manifest.json")
+                self.update_planning_progress(run_dir / "manifest.json", log_path)
                 time.sleep(1)
             code = self.planning_process.returncode
         self.planning_process = None
         if code:
             raise RuntimeError(f"规划未完成（退出码 {code}），已保留日志：{log_path}")
-        with self.lock:
-            self.job["progress"] = {"message": "正在校核并保存最终路线", "completed": 0, "total": len(config.pipes)}
-        self.update_planning_progress(run_dir / "manifest.json")
+        report("正在读取工程路线与校核空间", 82)
         routes = read_json(run_dir / "routes_engineered.json")["routes"]
         route_ids = [r.get("pipe_id") for r in routes]
         if len(route_ids) != len(selected_ids) or set(route_ids) != selected_ids:
             raise ValueError(f"规划结果与本次勾选的管路不一致。结果已保留：{run_dir}")
-        if any(not r.get("segments") or r.get("diagnostic_only") for r in routes):
-            raise ValueError(f"部分管路未生成可编辑工程曲线。结果已保留：{run_dir}。请检查失败原因。")
+        self._require_editable_plan(routes, run_dir, config)
         space_path = str(reuse_space_json or run_dir / "planning_space.json")
         models_by_pipe = self._load_collision_models(config, space_path)
         lookup = {p.pipe_id: p for p in config.pipes}
-        updated = [refresh_route(r, lookup[r["pipe_id"]], hose_entry(r, lookup[r["pipe_id"]]),
-                    models_by_pipe[r["pipe_id"]]) for r in routes]
+        updated = []
+        for route in routes:
+            pipe_id = route["pipe_id"]
+            report(f"正在复核工程路线 {pipe_id}", 84+9*len(updated)/len(routes),
+                   len(updated), len(routes), "根")
+            updated.append(refresh_route(route, lookup[pipe_id], hose_entry(route, lookup[pipe_id]),
+                                         models_by_pipe[pipe_id]))
+        report("正在校核管间净空", 93, len(updated), len(routes), "根")
         check_pairs(updated, config)
         self._require_valid_routes(updated)
-        self.config, self.routes, self.stage = config, updated, "edit"
-        self.legacy_readonly = False
-        self.endpoint_draft = draft
-        self.space_path, self.models_by_pipe = space_path, models_by_pipe
-        self.environment_dirty = False
-        self._save_environment_rules()
-        with self.lock:
-            self.job["progress"] = {"message": "正在校核并保存最终路线", "completed": len(updated), "total": len(config.pipes)}
+        report("正在保存路线、工程及材料清单", 96)
         write_json(run_dir / "material_costs.json", build_costs(updated, config, self.prices))
-        self.save_project(OUTPUT / "sessions" / run_id)
+        # Publish the new route only after the session can be reopened. A disk
+        # error leaves the previous input and saved result available for retry.
+        previous = (self.config, self.routes, self.stage, self.endpoint_draft, self.space_path,
+                    self.models_by_pipe, self.environment_dirty, self.saved, self.result_project)
+        with self.lock:
+            try:
+                self.config, self.routes, self.stage, self.endpoint_draft = config, updated, "edit", draft
+                self.space_path, self.models_by_pipe, self.environment_dirty = space_path, models_by_pipe, False
+                self.save_project(OUTPUT / "sessions" / run_id)
+                self._save_environment_rules()
+            except Exception:
+                (self.config, self.routes, self.stage, self.endpoint_draft, self.space_path,
+                 self.models_by_pipe, self.environment_dirty, self.saved, self.result_project) = previous
+                raise
         return {"message": "规划完成，已显示最终工程路线"}
 
-    def update_planning_progress(self, manifest_path):
+    def update_planning_progress(self, manifest_path, log_path=None):
         """Show recorded planner progress; an incomplete file read is retried next poll."""
         try:
             manifest = read_json(manifest_path)
-        except (FileNotFoundError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError):
             return
         records = manifest.get("pipes", [])
-        current = next((r["pipe_id"] for r in records if r["status"] == "running"), None)
+        active = next((r for r in records if r["status"] == "running"), {})
+        current = active.get("pipe_id")
         completed = sum(r["status"] == "completed" for r in records)
         message = f"正在规划 {current}" if current else ("正在汇总与校核路线" if records else "正在准备环境与规划空间")
-        with self.lock:
-            self.job["progress"] = {"message": message, "completed": completed,
-                                    "total": manifest["pipe_count"]}
+        if not records:
+            # The worker already flushes each completed section to its log.
+            # Read only the tail; the multi-GB planning space stays in its worker.
+            if log_path:
+                with Path(log_path).open("rb") as log:
+                    log.seek(max(0, log.seek(0, os.SEEK_END)-8192))
+                    matches = re.findall(rb"\[SECTION\] +([0-9]+)/([0-9]+)", log.read())
+                if matches:
+                    done, total = map(int, matches[-1])
+                    if total:
+                        self._progress("正在构建环境规划截面", 12+20*done/total, done, total, "个截面")
+                        return
+            self._progress(message, 10)
+            return
+        total = manifest["pipe_count"]
+        detail = active.get("progress", {})
+        if current and detail.get("message"):
+            message = f"{current} · {detail['message']}"
+        fraction = float(detail.get("fraction", 0.))
+        self._progress(message, 35+45*(completed+fraction)/max(1, total), completed, total, "根")
 
     def do_edit(self, args):
         self._require_v3()
@@ -884,6 +1026,8 @@ class Workbench:
             raise ValueError("环境已变更，请重新生成规划后微调")
         if self.stage != "edit":
             raise ValueError("请先生成工程路线")
+        if args["edit"]["kind"] == "hose":
+            return self.do_optimize({**args, "scope": "hose_local"})
         pipe_id = args["pipe_id"]
         pipe = next(p for p in self.config.pipes if p.pipe_id == pipe_id)
         index = next(i for i,r in enumerate(self.routes) if r["pipe_id"] == pipe_id)
@@ -892,7 +1036,7 @@ class Workbench:
         check_pairs(updated, self.config)
         # Commit only after all geometry operations finish. Failed edits cannot
         # leave a half-updated route, hose or stale other-pipe clearance report.
-        self._require_valid_routes(updated)
+        self._require_valid_routes(updated, pipe_id)
         self._save_route_replacement(updated, OUTPUT / "sessions" / ("edit_"+stamp()))
         return {"message": "修改已应用，约束警告已更新"}
 
@@ -912,14 +1056,16 @@ class Workbench:
         pipe = next(p for p in self.config.pipes if p.pipe_id == args["pipe_id"])
         source_version = route_version(route)
         draft = args.get("edit")
-        if draft is not None and draft.get("kind") != "batch":
-            raise ValueError("全线重新规划只接收途径点草稿")
+        if draft is not None and draft.get("kind") not in {"batch", "hose"}:
+            raise ValueError("重新规划只接收管路途径点或胶管草稿")
+        local = args.get("scope") == "hose_local"
+        if local and (not draft or draft.get("kind") != "hose"):
+            raise ValueError("局部胶管重规划需要胶管草稿")
         def progress(message):
-            with self.lock:
-                self.job["progress"] = {"message": message}
+            self._progress(message, 25)
         self.optimization_candidate = None
         started = time.perf_counter()
-        progress("正在验证环境缓存")
+        report("正在验证环境缓存", 8)
         space_key = self._replan_space_key()
         model = self.models_by_pipe.get(pipe.pipe_id)
         if model is None:
@@ -933,20 +1079,23 @@ class Workbench:
                 raise ValueError("规划空间尚未构建完成")
             cached = self._replan_space = (space_key[1:], {"ranges": space["ranges"]})
         cache_seconds = time.perf_counter()-started
-        candidate = replan_route(route, pipe, cached[1], model, self.routes, self.config,
-                                 draft, self.cancel_optimization.is_set, progress)
+        search = replan_hose if local else replan_route
+        candidate = search(route, pipe, cached[1], model, self.routes, self.config,
+                           draft, self.cancel_optimization.is_set, progress)
         if self.cancel_optimization.is_set():
-            raise ValueError("已取消全线重新规划，原路线和草稿保留")
+            raise ValueError("已取消重新规划，原路线和草稿保留")
+        report("候选已通过整管校核，正在核对环境版本并准备预览", 94)
         if self._replan_space_key() != space_key:
             raise ValueError("规划期间环境已变更，原路线和草稿保留")
         candidate["optimization_source_version"] = source_version
         candidate["optimization_source_edit"] = copy.deepcopy(draft)
         candidate["optimization_space_key"] = list(space_key)
         self.optimization_candidate = candidate
-        report = candidate["optimization_report"]
-        report.update(environment_cache_reused=True, cache_seconds=cache_seconds,
+        summary = candidate["optimization_report"]
+        summary.update(environment_cache_reused=True, cache_seconds=cache_seconds,
                       elapsed_seconds=time.perf_counter()-started)
-        return {"message": f"全线候选已通过整管校核（{report['elapsed_seconds']:.1f} 秒）；请比较后接受或放弃"}
+        label = "胶管局部候选" if local else "全线候选"
+        return {"message": f"{label}已通过整管校核（{summary['elapsed_seconds']:.1f} 秒）；请比较后接受或放弃"}
 
     def do_accept_optimization(self, args):
         self._require_v3()
@@ -961,15 +1110,21 @@ class Workbench:
         if args.get("edit") != candidate.get("optimization_source_edit"):
             raise ValueError("编辑草稿已改变，请重新优化；原路线和草稿保留")
         pipe = next(p for p in self.config.pipes if p.pipe_id == candidate["pipe_id"])
+        report("正在复核候选路线与胶管目标", 20)
         checked = refresh_route(copy.deepcopy(candidate), pipe, hose_entry(candidate, pipe),
                                 self.models_by_pipe.get(pipe.pipe_id))
+        targets = checked.pop("optimization_hose_targets", [])
+        if targets and not hose_material_report(checked, targets)["valid"]:
+            raise ValueError("候选胶管未按指定管身或端口通过全部目标，原路线和草稿保留")
         for key in ("optimization_source_edit", "optimization_space_key", "optimization_source_version"):
             checked.pop(key, None)
         updated = [copy.deepcopy(checked if r is current else r) for r in self.routes]
+        report("正在校核管间净空", 72)
         check_pairs(updated, self.config)
-        self._require_valid_routes(updated)
+        self._require_valid_routes(updated, pipe.pipe_id)
         if list(self._replan_space_key()) != candidate["optimization_space_key"]:
             raise ValueError("校核期间环境已变更，原路线和草稿保留")
+        report("正在保存确认的路线与材料清单", 94)
         self._save_route_replacement(updated, OUTPUT / "sessions" / ("optimized_"+stamp()))
         self.optimization_candidate = None
         return {"message": "已接受重新规划的路线，并保存路线与成本清单"}
@@ -1022,6 +1177,15 @@ class Workbench:
             raise ValueError("环境零件或约束已变更，请重新生成规划")
         if not self.routes or any(not r.get("exportable") for r in self.routes):
             raise ValueError("存在缺少有效工程曲线的管路，不能生成 CATPart")
+        pipes = {p.pipe_id: p for p in self.config.pipes}
+        for route in self.routes:
+            require_single_hose(route, pipes[route["pipe_id"]])
+            clamps = pipes[route["pipe_id"]].clamp_segments
+            if clamps and not clamp_segment_report(route["segments"], clamps, route["component_segments"])["valid"]:
+                raise ValueError(f"{route['pipe_id']} 的实际金属直段未通过卡扣复核，无法导出")
+            measured = measured_hose(route)
+            if measured and not measured["valid"]:
+                raise ValueError(f"{route['pipe_id']} 胶管真实弧长必须严格大于 100 mm，当前不能导出")
         from main4 import create_catia_part, safe_name
         folder = self.save_project(OUTPUT / "exports" / stamp())
         manifest = {"status": "running", "files": [], "warnings_allowed": True}

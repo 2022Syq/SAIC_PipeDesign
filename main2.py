@@ -22,6 +22,7 @@ from typing import Optional
 import numpy as np
 
 import settings
+from clamp_geometry import clamp_records
 from common_space import html_aspect_ratio, html_x_range, load_json, load_step_meshes_for_html, save_json
 from hanger_utils import hard_waypoint_report, hanger_distance_report, settings_hanger_points
 
@@ -1809,6 +1810,7 @@ def joint_astar_path(
     waypoints=None,
     cancelled=None,
     search_options=None,
+    clamp_segments=(),
 ) -> tuple[np.ndarray, dict]:
     validation_model = validation_model or model
     cancelled = cancelled or (lambda: False)
@@ -1818,6 +1820,34 @@ def joint_astar_path(
     mandatory = [np.asarray(point, dtype=float) for point in waypoints] if waypoints is not None else []
     if any(point.shape != (3,) or not np.isfinite(point).all() for point in mandatory):
         raise ValueError("route waypoints must be finite XYZ points")
+    clamps = clamp_records(clamp_segments)
+    if clamps and waypoints is None:
+        mandatory = [np.asarray(item[key]) for item in clamps for key in ("entry", "exit")]
+    forced_exits = set()
+    cursor = 0
+    for clamp in clamps:
+        entry, exit_point = np.asarray(clamp["entry"]), np.asarray(clamp["exit"])
+        begin = next((i for i in range(cursor, len(mandatory)-1)
+                      if dist(mandatory[i], entry) <= 1e-7), None)
+        end = next((i for i in range(begin+1, len(mandatory))
+                    if dist(mandatory[i], exit_point) <= 1e-7), None) if begin is not None else None
+        if end is None:
+            raise RuntimeError(f"卡扣 {clamp['name']} 的入口、出口须按配置顺序经过")
+        # Ordinary editor points on the fixed span remain independently
+        # checked after forming. The exact edge satisfies them without a bend.
+        delta = exit_point-entry
+        previous = 0.
+        for p in mandatory[begin+1:end]:
+            ratio = float(np.dot(p-entry, delta)/np.dot(delta, delta))
+            if not previous < ratio < 1. or dist(entry+ratio*delta, p) > .1+1e-8:
+                raise RuntimeError(f"卡扣 {clamp['name']} 内的途径点与固定金属直线冲突")
+            previous = ratio
+        del mandatory[begin+1:end]
+        if not all(joint_segment_allowed(check, entry, exit_point, profile.allow_soft)[0]
+                   for check in (model, validation_model)):
+            raise RuntimeError(f"卡扣 {clamp['name']} 的金属直线与障碍或其他管路冲突")
+        forced_exits.add(begin+1)
+        cursor = begin+1
     for index, point in enumerate(mandatory, 1):
         hard, soft, _names = model.point_status(point)
         in_bounds = (model.x_values[0] <= point[0] <= model.x_values[-1]
@@ -1833,7 +1863,7 @@ def joint_astar_path(
 
     # Try the shortest guide through every required point before building a
     # lattice route. Both branches retain the same endpoint and clearance gates.
-    if options.get("direct"):
+    if options.get("direct") or options.get("prefer_direct"):
         direct = remove_duplicate_points(np.vstack([start, start_anchor, *mandatory, goal_anchor, goal]))
         if len(direct) >= 3 and curve_allowed(validation_model, direct, profile.allow_soft):
             return direct, {
@@ -1842,7 +1872,8 @@ def joint_astar_path(
                 "endpoint_tangency": endpoint_anchor_tangency_info(
                     direct, start, goal, start_anchor, goal_anchor, start_dir, goal_dir),
             }
-        raise RuntimeError("途径点之间的直连导线存在环境或管间阻挡")
+        if options.get("direct"):
+            raise RuntimeError("途径点之间的直连导线存在环境或管间阻挡")
 
     starts = nearby_connector_nodes(
         start_anchor, axes, model, profile.allow_soft,
@@ -1949,7 +1980,13 @@ def joint_astar_path(
         previous_state = came_from.get(state)
         incoming = cp - node_point(previous_state[0]) if previous_state else None
         incoming_length = math.hypot(*incoming) if incoming is not None else 0.
-        for dx, dy, dz_index in neighbor_offsets:
+        offsets = neighbor_offsets
+        if next_waypoint in forced_exits:
+            # Entry and exit may be oblique to every lattice axis. Traverse
+            # their already collision-checked chord as a single directed edge.
+            target = waypoint_nodes[next_waypoint]
+            offsets = [tuple(b-a for a, b in zip(current, target))]
+        for dx, dy, dz_index in offsets:
             neighbor = (current[0] + dx, current[1] + dy, current[2] + dz_index)
             if not (0 <= neighbor[0] < len(axes[0]) and 0 <= neighbor[1] < len(axes[1]) and 0 <= neighbor[2] < len(axes[2])):
                 continue
@@ -2133,6 +2170,7 @@ def build_joint_route(
     route_waypoints=None,
     cancelled=None,
     search_options=None,
+    clamp_segments=(),
 ):
     print(f"\n--- Planning {profile.name} with joint X/Y sections ---")
     validation_model = validation_model or model
@@ -2142,6 +2180,7 @@ def build_joint_route(
         waypoints=route_waypoints,
         cancelled=cancelled,
         search_options=search_options,
+        **({"clamp_segments": clamp_segments} if clamp_segments else {}),
     )
     hard_points = [np.asarray(point, dtype=float) for point in (hard_waypoints or [])]
     if hard_points and route_waypoints is None:
@@ -2214,6 +2253,7 @@ def build_joint_route(
         "hanger_valid": bool(hanger_report["all_within_range"]),
         "hard_waypoints": [point.tolist() for point in hard_points],
         "hard_waypoint_names": list(hard_waypoint_names or []),
+        "clamp_segments": clamp_records(clamp_segments),
         "hard_waypoint_report": hard_report,
         "hard_waypoint_valid": bool(hard_report["all_within_tolerance"]),
         "search": search_info,
@@ -2632,9 +2672,10 @@ def plan_pipe_routes(
 
     routes = []
     profile_failures = []
+    clamps = clamp_records(value("clamp_segments", ()))
     clamp_normals = {item['guardian_name']: item['connector']
-                     for item in value('double_clamp_constraints', ())}
-    for profile in make_profiles():
+                     for item in value('double_clamp_constraints', ()) if item.get('guardian_name')}
+    for index, profile in enumerate(make_profiles()):
         if cancelled is not None and cancelled():
             raise RuntimeError("route search cancelled")
         if progress is not None:
@@ -2648,6 +2689,7 @@ def plan_pipe_routes(
                 hard_waypoint_normals=[clamp_normals.get(name) for name in hard_waypoint_names],
                 route_waypoints=route_waypoints,
                 cancelled=cancelled,
+                **({"clamp_segments": clamps, "search_options": {"prefer_direct": index == 0}} if clamps else {}),
             )
         except RuntimeError as exc:
             if cancelled is not None and cancelled():
@@ -2686,6 +2728,7 @@ def plan_pipe_routes(
         "allow_hard_conflicts": bool(allow_hard_conflicts),
         "hard_waypoints": [point.tolist() for point in hard_waypoints],
         "hard_waypoint_names": hard_waypoint_names,
+        "clamp_segments": clamps,
         "profile_failures": profile_failures,
         "space_json": str(space.get("source_json", "")),
         "path": default_route["path"],

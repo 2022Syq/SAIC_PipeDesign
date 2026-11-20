@@ -171,20 +171,53 @@ def arc_length(segment, t0=0., t1=1.):
 def length_bounds(segment, precision=1e-5):
     """Chord/control-polygon lower/upper bounds on the true arc length."""
     points = _controls(segment)
-    stack = [(points, float(precision), 0)]
+    budget = float(precision)
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError("胶管弧长计算精度必须为有限正数")
+    stack = [(points[None, :, :], budget, 0)]
     lower = upper = 0.
     while stack:
-        local, budget, depth = stack.pop()
-        lo = float(np.linalg.norm(local[-1]-local[0]))
-        hi = float(np.linalg.norm(np.diff(local, axis=0), axis=1).sum())
-        if hi-lo <= budget or depth >= 24:
-            lower += lo
-            upper += hi
-        else:
-            left, right = _split(local)
-            stack.extend(((left, budget/2, depth+1), (right, budget/2, depth+1)))
+        nets, budget, depth = stack.pop()
+        lo = np.linalg.norm(nets[:, -1]-nets[:, 0], axis=1)
+        hi = np.linalg.norm(np.diff(nets, axis=1), axis=2).sum(axis=1)
+        done = (hi-lo <= budget) | (depth >= 24)
+        lower += float(lo[done].sum())
+        upper += float(hi[done].sum())
+        remaining = nets[~done]
+        # Split many independent intervals together with the same de Casteljau
+        # construction as _split. Limit each pair of child batches to 1024 nets.
+        for start in range(0, len(remaining), 512):
+            levels = [remaining[start:start+512]]
+            for _ in range(1, len(points)):
+                row = levels[-1]
+                levels.append(.5*(row[:, :-1]+row[:, 1:]))
+            left = np.stack([row[:, 0] for row in levels], axis=1)
+            right = np.stack([row[:, -1] for row in reversed(levels)], axis=1)
+            stack.append((np.concatenate((left, right)), budget/2, depth+1))
     guard = 1e-12*max(1., upper)
     return max(0., lower-guard), upper+guard
+
+
+def hose_length_report(segment, minimum_length=100., *, control_error_mm=0.):
+    """Certify true arc length above 100 mm and any higher configured minimum."""
+    minimum = float(minimum_length)
+    error = float(control_error_mm)
+    if not math.isfinite(minimum) or minimum <= 0 or not math.isfinite(error) or error < 0:
+        raise ValueError("胶管配置最小长度须为有效正数，控制点误差须为有限非负值")
+    minimum = max(100., minimum)
+    lower, upper = length_bounds(segment)
+    length = arc_length(segment)
+    chord = math.dist(segment["start"], segment["end"])
+    # Bound the change in arc length by integrating the derivative uncertainty.
+    # Each derivative control is degree * (P[i+1] - P[i]).
+    length_error = 2 * segment["degree"] * error
+    lower, upper = max(0., lower-length_error), upper+length_error
+    # The guarded lower bound rejects numerical residue at exactly 100 mm.
+    # A chord at a higher (inclusive) configured minimum proves that floor.
+    valid = lower > 100. and max(lower, chord-2*error) >= minimum
+    return {"valid": valid, "length_mm": length, "chord_mm": chord,
+            "slack_mm": max(0., length-chord), "length_lower_bound_mm": lower,
+            "length_upper_bound_mm": upper, "minimum_length_mm": minimum}
 
 
 def parameter_at_length(segment, distance):
@@ -389,6 +422,7 @@ def curvature_report(segment, outer_diameter, max_depth=24):
     cross_scale = float(np.linalg.norm(cross, axis=1).max())
     straight = cross_scale <= 1e-12*scale**2
     maximum_observed = maximum_bound = 0.
+    minimum_speed = float("inf")
     worst_parameter, examined = 0., 0
     # Subdivide derivative Bernstein nets directly. Re-differencing tiny
     # position spans would amplify cancellation near a strict radius boundary.
@@ -428,6 +462,7 @@ def curvature_report(segment, outer_diameter, max_depth=24):
             break
         if bound < limit and (bound-maximum_observed <= max(1e-7, limit*.002) or straight):
             maximum_bound = max(maximum_bound, bound)
+            minimum_speed = min(minimum_speed, speed_lower)
             continue
         if depth >= max_depth:
             reason = "连续曲率区间跨越 3D 或正则性无法可靠判定"
@@ -441,6 +476,7 @@ def curvature_report(segment, outer_diameter, max_depth=24):
             "minimum_actual_radius_mm": None if straight else (1./maximum_observed if maximum_observed else None),
             "minimum_radius_lower_bound_mm": None if straight else (float(1./maximum_bound) if maximum_bound and reason is None else None),
             "maximum_curvature_upper": float(maximum_bound) if reason is None else None,
+            "minimum_speed_lower_mm_per_u": float(minimum_speed) if reason is None else None,
             "worst_parameter": worst_parameter, "intervals_checked": examined,
             "method": "adaptive_bernstein_derivative_hull", "failure_reason": reason}
 
@@ -491,14 +527,44 @@ def validate_spline(segment, outer_diameter, plane_tolerance=PLANE_TOLERANCE_MM)
     return report
 
 
-def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_length=100.):
-    """Fit fixed endpoints/G1 tangents; every accepted candidate is certified.
-
-    A finite search may reject a feasible layout. It never relaxes the user's
-    deviation, planarity, length or strict curvature requirements to accept it.
-    """
+def _certify_hose(candidate, outer_diameter, minimum_length, reference, tolerance):
+    from pipe_ui.geometry import RouteCurve
     if not .1 <= float(tolerance) <= 2.:
-        raise ValueError("胶管最大替换偏差须在 0.1–2 mm 内")
+        raise ValueError("胶管形状偏好参考值须在 0.1–2 mm 内")
+    report = validate_spline(candidate, outer_diameter)
+    if not report["valid"]:
+        raise ValueError(report["failure_reason"])
+    length = hose_length_report(candidate, minimum_length)
+    if not length["valid"]:
+        raise ValueError(f"胶管真实弧长须严格大于 100 mm 且达到配置下限 "
+                         f"{length['minimum_length_mm']:g} mm，当前下界 {length['length_lower_bound_mm']:.9f} mm")
+    report.update(length, constraint_version="v3", length_numeric_precision_mm=LENGTH_PRECISION_MM)
+    if reference:
+        deviation = deviation_report([candidate], reference, tolerance)
+        original_length = RouteCurve(reference).length
+        report.update(**{key: value for key, value in deviation.items() if key not in ("valid", "method")},
+                      deviation_method=deviation["method"], within_shape_preference=deviation["valid"],
+                      original_length_mm=original_length, length_change_mm=length["length_mm"]-original_length)
+        candidate["reference_segments"] = copy.deepcopy(reference)
+    candidate["fit_report"] = copy.deepcopy(report)
+    return candidate, report
+
+
+def build_native_hose(start, end, start_tangent, end_tangent, tensions, outer_diameter, *,
+                      minimum_length=100., reference_segments=None, tolerance=1.):
+    """Build and certify one CATIA Connect with its specified endpoints, axes and tensions."""
+    from catia_v3 import native_quintic_controls
+    controls = native_quintic_controls(start, end, start_tangent, end_tangent, tensions)
+    plane = plane_from_axes(start, end, start_tangent, end_tangent)
+    candidate = make_segment(controls, plane=plane, construction="catia_explicit_tangent_quintic_v1",
+                             catia_tensions=[float(x) for x in tensions])
+    return _certify_hose(candidate, outer_diameter, minimum_length, reference_segments, tolerance)
+
+
+def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_length=100.):
+    """Fit fixed endpoints/G1 tangents. Closeness to the guide is a preference."""
+    if not .1 <= float(tolerance) <= 2.:
+        raise ValueError("胶管形状偏好参考值须在 0.1–2 mm 内")
     from pipe_ui.geometry import RouteCurve  # local import avoids dependency cycle
     curve = RouteCurve(original_segments)
     reference = copy.deepcopy(original_segments)
@@ -548,29 +614,18 @@ def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_len
             for factor in (1.005, .995, 1.02, .98, 1.05, .95):
                 candidates.append(catia_quintic(p, q, t, u, tensions*factor, plane=plane))
     failures = []
-    original_length = RouteCurve(reference).length
+    best = None
     for candidate in candidates:
-        report = validate_spline(candidate, outer_diameter)
-        if not report["valid"]:
-            failures.append(report["failure_reason"])
+        try:
+            certified = _certify_hose(candidate, outer_diameter, minimum_length, reference, tolerance)
+        except ValueError as exc:
+            failures.append(str(exc))
             continue
-        lower, upper = length_bounds(candidate)
-        # A straight 100 mm interval has an exact chord lower bound. Curved
-        # borderline lengths require the conservative lower bound to pass.
-        chord = float(np.linalg.norm(np.asarray(candidate["end"])-candidate["start"]))
-        if max(lower, chord) < minimum_length-LENGTH_PRECISION_MM:
-            failures.append(f"胶管真实弧长下界 {max(lower, chord):.6f} mm 小于 {minimum_length:g} mm")
-            continue
-        deviation = deviation_report([candidate], reference, tolerance)
-        if not deviation["valid"]:
-            failures.append(f"胶管替换偏差上界 {deviation['max_deviation_upper_mm']:.6f} mm 超过 {tolerance:g} mm")
-            continue
-        report.update(**{k: v for k, v in deviation.items() if k not in ("valid", "method")},
-                      deviation_method=deviation["method"], constraint_version="v3",
-                      original_length_mm=original_length, length_change_mm=report["length_mm"]-original_length,
-                      length_lower_bound_mm=lower, length_upper_bound_mm=upper,
-                      length_numeric_precision_mm=LENGTH_PRECISION_MM)
-        candidate["reference_segments"] = reference
-        candidate["fit_report"] = copy.deepcopy(report)
-        return candidate, report
+        report = certified[1]
+        if report["within_shape_preference"]:
+            return certified
+        if best is None or report["max_deviation_upper_mm"] < best[1]["max_deviation_upper_mm"]:
+            best = certified
+    if best is not None:
+        return best
     raise ValueError("胶管平面 Spline 候选未通过："+"；".join(dict.fromkeys(failures)))

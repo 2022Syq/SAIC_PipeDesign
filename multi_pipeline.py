@@ -366,6 +366,9 @@ def _point_entries(pipe: Any) -> list[tuple[str, list[float]]]:
         name = guardian.get("name") if isinstance(guardian, Mapping) else getattr(guardian, "name", None)
         if point is not None:
             entries.append((f"{pipe_id}.{name or f'guardian_{index}'}", [float(v) for v in point]))
+    from clamp_geometry import clamp_records
+    for clamp in clamp_records(_pipe_value(pipe, "clamp_segments", ())):
+        entries.extend((f"{pipe_id}.{clamp['name']}.{end}", clamp[end]) for end in ("entry", "exit"))
     return entries
 
 
@@ -504,6 +507,24 @@ def _double_clamp_reports(config, pipes_by_id, routes_by_id) -> list[dict[str, A
     if not clamps:
         return []
     from route_clearance import double_clamp_report, local_radius_at_point
+    from clamp_geometry import clamp_records, clamp_segment_report
+
+    def attachment(pipe, route, clamp_id, guardian_name):
+        if clamp_id:
+            records = clamp_records(_pipe_value(pipe, "clamp_segments", ()))
+            span = next((item for item in records if item["id"] == clamp_id), None)
+            if span is None:
+                raise ValueError(f"双管夹引用了未绑定的卡扣 {clamp_id}")
+            mid = [(a+b)/2. for a, b in zip(span["entry"], span["exit"])]
+            valid = bool(route.get("segments")) and clamp_segment_report(
+                route["segments"], [span], route.get("component_segments"))["valid"]
+            # The surveyed segment supplies this clamp's axis. Full curve
+            # verification above confirms it belongs to straight metal.
+            return mid, [span["entry"], span["exit"]], valid
+        for item in _pipe_value(pipe, "required_hangers", ()):
+            if _pipe_value(item, "name") == guardian_name:
+                return _pipe_value(item, "point"), route, True
+        raise ValueError(f"double clamp guardian {guardian_name} is not resolved")
 
     reports = []
     for clamp in clamps:
@@ -513,25 +534,14 @@ def _double_clamp_reports(config, pipes_by_id, routes_by_id) -> list[dict[str, A
         pipe_b = pipes_by_id.get(clamp.pipe_b)
         if route_a is None or route_b is None or pipe_a is None or pipe_b is None:
             continue
-        guardian_a = next(
-            (item for item in (_pipe_value(pipe_a, "required_hangers", ()) or ())
-             if (item.get("name") if isinstance(item, Mapping) else getattr(item, "name", None)) == clamp.guardian_a),
-            None,
-        )
-        guardian_b = next(
-            (item for item in (_pipe_value(pipe_b, "required_hangers", ()) or ())
-             if (item.get("name") if isinstance(item, Mapping) else getattr(item, "name", None)) == clamp.guardian_b),
-            None,
-        )
-        if guardian_a is None or guardian_b is None:
-            raise ValueError(f"double clamp {clamp.name} guardian references are not resolved")
-        point_a = guardian_a.get("point") if isinstance(guardian_a, Mapping) else guardian_a.point
-        point_b = guardian_b.get("point") if isinstance(guardian_b, Mapping) else guardian_b.point
+        clamp_a, clamp_b = getattr(clamp, "clamp_a", None), getattr(clamp, "clamp_b", None)
+        point_a, axis_a, valid_a = attachment(pipe_a, route_a, clamp_a, clamp.guardian_a)
+        point_b, axis_b, valid_b = attachment(pipe_b, route_b, clamp_b, clamp.guardian_b)
         report = double_clamp_report(
-            route_a,
+            axis_a,
             point_a,
             local_radius_at_point(route_a, point_a, _planning_radius(pipe_a)),
-            route_b,
+            axis_b,
             point_b,
             local_radius_at_point(route_b, point_b, _planning_radius(pipe_b)),
             tangent_tolerance_deg=float(clamp.tangent_tolerance_deg),
@@ -547,6 +557,11 @@ def _double_clamp_reports(config, pipes_by_id, routes_by_id) -> list[dict[str, A
             "pipe_id_b": clamp.pipe_b,
             "guardian_b": clamp.guardian_b,
         })
+        if clamp_a:
+            report.update(clamp_a=clamp_a, clamp_b=clamp_b,
+                          midpoint_a=point_a, midpoint_b=point_b,
+                          clamp_a_valid=valid_a, clamp_b_valid=valid_b,
+                          valid=bool(report["valid"] and valid_a and valid_b))
         reports.append(report)
     return reports
 
@@ -609,6 +624,10 @@ def _engineering_is_formally_valid(route: Any) -> bool:
     for path_key in ("engineered_path", "guide_path"):
         path = route.get(path_key)
         if not isinstance(path, (list, tuple)) or len(path) < 2:
+            return False
+    if route.get("clamp_segments"):
+        from clamp_geometry import has_clamp_materials
+        if not has_clamp_materials(route) or not route.get("clamp_segment_report", {}).get("valid"):
             return False
     for key in ("geometry_report", "constraint_report"):
         report = route.get(key)
@@ -782,7 +801,7 @@ def run_multi_pipe(
     pipes_by_id = {_pipe_id(pipe, index): pipe for index, pipe in enumerate(pipes)}
     from main1 import build_shared_space
     from main2 import DualSectionModel, export_html as export_guide_html, plan_pipe_routes, section_polygons
-    from main3 import engineer_pipe_route, export_engineering_html
+    from main3 import SleeveLayoutSearchError, engineer_pipe_route, export_engineering_html
     from main4 import create_catia_part
     import settings
 
@@ -919,8 +938,29 @@ def run_multi_pipe(
                 pipe_started = time.perf_counter()
                 planning_started = pipe_started
                 planning_error = None
+                def pipe_progress(message, fraction):
+                    record["progress"] = {"message": message, "fraction": fraction}
+                    _write_json(run_dir / "manifest.json", manifest)
+
                 try:
                     planning_kwargs = {}
+                    if _accepts_keyword(plan_pipe_routes, "progress"):
+                        from main2 import make_profiles
+                        profiles = make_profiles()
+                        profile_labels = [p.description.split("：", 1)[0] for p in profiles]
+                        search_index = 0
+
+                        def search_progress(message):
+                            nonlocal search_index
+                            if search_index < len(profiles):
+                                label = profile_labels[search_index]
+                                pipe_progress(f"搜索 {label}（{search_index+1}/{len(profiles)}）",
+                                              .05+.45*search_index/len(profiles))
+                                search_index += 1
+                            else:
+                                pipe_progress(message, .50)
+
+                        planning_kwargs["progress"] = search_progress
                     if _accepts_keyword(plan_pipe_routes, "reserved_routes"):
                         planning_kwargs["reserved_routes"] = reserved
                     if _accepts_keyword(plan_pipe_routes, "allow_hard_conflicts"):
@@ -937,6 +977,8 @@ def run_multi_pipe(
                 selected_engineered = None
                 selected_reports = None
                 selected_formal = False
+                prefer_slack = _pipe_value(pipe, "engineering_parameters", {}).get("hose_slack_preferred", False)
+                best_hose_rank = None
                 failed_candidates = []
                 raw_candidates = planning_result.get("routes", []) if isinstance(planning_result, Mapping) else []
                 candidates = list(raw_candidates or [])
@@ -946,7 +988,32 @@ def run_multi_pipe(
                 diagnostic_engineered = None
                 diagnostic_reports: list[dict[str, Any]] = []
 
-                for candidate in candidates:
+                # Append sleeve retries behind every original guide. A previously
+                # acceptable route therefore keeps its original priority and shape.
+                attempts = [(candidate, None) for candidate in candidates]
+                staged_recovery = _accepts_keyword(engineer_pipe_route, "recovery_stage")
+                corridor_recovery = _accepts_keyword(engineer_pipe_route, "reserved_hose_routes")
+                corridor_guides = set()
+
+                def queue_next_recovery(candidate, stage, guide_conflicts):
+                    if stage == "short":
+                        attempts.append((candidate, "extended"))
+                    elif stage == "extended" and corridor_recovery and not guide_conflicts:
+                        key = (tuple(map(tuple, candidate["path"])), bool(candidate.get("allow_soft")))
+                        if key not in corridor_guides:
+                            corridor_guides.add(key)
+                            attempts.append((candidate, "corridor"))
+
+                for attempt_index, (candidate, recovery_stage) in enumerate(attempts):
+                    recover_sleeves = recovery_stage is not None
+                    if recover_sleeves and selected_formal and (not prefer_slack or best_hose_rank[0] == 0.):
+                        break
+                    phase = {"short": "短程套轴重建", "extended": "扩展套轴重建",
+                             "corridor": "搜索胶管通道", "all": "重建铝套及胶管"}.get(recovery_stage)
+                    phase = phase or f"工程曲线候选 {attempt_index+1}/{len(candidates)}"
+                    fraction = (.56+.25*attempt_index/max(1,len(candidates))
+                                if not recover_sleeves else .88)
+                    pipe_progress(f"{phase} · 正在构建圆弧、胶管及铝套", fraction)
                     guide_reports = _clearance_against_reserved(pipe, candidate, reserved)
                     guide_conflicts = _invalid_clearance_reports(guide_reports)
                     candidate_channel = _channel_width_report(
@@ -959,13 +1026,29 @@ def run_multi_pipe(
                             pipe,
                             color=candidate.get("color", "#2563eb"),
                             collision_model=collision_model,
+                            **({"recover_sleeves": True} if recover_sleeves else {}),
+                            **({"recovery_stage": recovery_stage} if recover_sleeves and staged_recovery else {}),
+                            **({"reserved_hose_routes": reserved} if recovery_stage == "corridor" else {}),
+                            **({"replan": {"clamp_companions": reserved}}
+                               if recover_sleeves and getattr(pipe, "double_clamp_constraints", ())
+                               and _accepts_keyword(engineer_pipe_route, "replan") else {}),
                         )
                     except Exception as exc:
+                        if isinstance(exc, SleeveLayoutSearchError) and not recover_sleeves:
+                            attempts.append((candidate, "short" if staged_recovery else "all"))
+                        else:
+                            queue_next_recovery(candidate, recovery_stage, guide_conflicts)
                         failed_candidates.append({
                             "name": candidate.get("name"),
                             "stage": "engineering",
                             "reason": str(exc),
                         })
+                        if getattr(exc, "hose_candidate_rejections", None):
+                            failed_candidates[-1]["hose_candidate_rejections"] = exc.hose_candidate_rejections
+                        if recover_sleeves:
+                            failed_candidates[-1]["attempt"] = "sleeve_recovery"
+                            failed_candidates[-1]["recovery_stage"] = recovery_stage
+                            continue
                         try:
                             engineered = _direct_guide_engineering(candidate, pipe, str(exc))
                         except Exception as diagnostic_exc:
@@ -973,6 +1056,7 @@ def run_multi_pipe(
                             failed_candidates[-1]["diagnostic_reason"] = str(diagnostic_exc)
                     if engineered is None:
                         continue
+                    pipe_progress(f"{phase} · 正在校核环境、管间净空及卡扣", fraction+.02)
                     final_reports = _clearance_against_reserved(pipe, engineered, reserved)
                     final_conflicts = _invalid_clearance_reports(final_reports)
                     engineered["channel_report"] = _channel_width_report(
@@ -1015,6 +1099,7 @@ def run_multi_pipe(
                         and _engineering_is_formally_valid(engineered)
                     )
                     if not formal:
+                        queue_next_recovery(candidate, recovery_stage, guide_conflicts)
                         failed_candidates.append({
                             "name": candidate.get("name"),
                             "stage": "acceptance",
@@ -1030,6 +1115,22 @@ def run_multi_pipe(
                             "double_clamp_reports": double_reports,
                         })
                         continue
+                    slack_values = [
+                        part["spline_report"]["slack_mm"]
+                        for part in engineered.get("hose_layout", {}).get("components", [])
+                        if part["kind"] == "hose" and "slack_mm" in (part.get("spline_report") or {})
+                    ]
+                    # Compare the finished assemblies from the original guides. Once
+                    # the optional allowance is met, extra slack has no value.
+                    deficit = 0.
+                    if prefer_slack and slack_values:
+                        deficit = max(0., settings.HOSE_SLACK_RECOMMENDED_MM - min(slack_values))
+                    soft_crossing = engineered.get("collision_report", {}).get("soft_bad_segments", 0) > 0
+                    rank = (deficit, soft_crossing, engineered.get("engineered_length", float("inf")),
+                            engineered.get("metal_bend_count", 0))
+                    if best_hose_rank is not None and rank >= best_hose_rank:
+                        continue
+                    best_hose_rank = rank
                     selected_guide = candidate
                     selected_engineered = engineered
                     selected_reports = guide_reports + final_reports
@@ -1037,13 +1138,15 @@ def run_multi_pipe(
                     selected_engineered["diagnostic_only"] = False
                     selected_engineered["formal_valid"] = True
                     selected_engineered["exportable"] = True
-                    break
+                    if not slack_values or (recover_sleeves and deficit == 0.):
+                        break
 
                 if not selected_formal:
                     # Only after strict planning produced no candidate may an
                     # explicitly authorized hard-conflict search provide the
                     # display-only route required by the HTML report.
                     if not candidates and allow_hard_conflicts:
+                        pipe_progress("正在诊断引导路径的硬约束冲突", .91)
                         diagnostic_model = DualSectionModel(
                             collision_sections[0],
                             collision_sections[1],
@@ -1163,6 +1266,7 @@ def run_multi_pipe(
                     if "channel_report" not in selected_engineered:
                         selected_engineered["channel_report"] = selected_guide["channel_report"]
 
+                pipe_progress("正在写入本管工程路线与净空校核记录", .96)
                 _write_pipe_result(pipe_dir, "engineering", selected_engineered)
                 _write_pipe_result(pipe_dir, "clearance", selected_reports or [])
                 conflict_count = len(selected_engineered.get("inter_pipe_conflicts", []))
@@ -1181,6 +1285,9 @@ def run_multi_pipe(
                     for item in selected_engineered.get("double_clamp_reports", [])
                 ):
                     blocking_reasons.append("double_clamp_constraint")
+                if selected_engineered.get("clamp_segments") and not selected_engineered.get(
+                    "clamp_segment_report", {}).get("valid"):
+                    blocking_reasons.append("clamp_segment")
                 if not selected_formal and not blocking_reasons:
                     blocking_reasons.append("engineering_or_constraint_failure")
                 record.update({

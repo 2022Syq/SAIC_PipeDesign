@@ -179,10 +179,10 @@ def deformation(curve, station, delta, influence):
     if not left+5 < station < right-5:
         raise ValueError("端点和接入切向段固定，请选择更靠近中间的位置")
     low, high = max(left, station-influence), min(right, station+influence)
-    # Preserve each existing GUADIAN straight bridge, including its tangent.
+    # Restrict deformation to the free span between fixed sections.
     for start, end in curve.fixed_intervals:
         if start - 1e-6 <= station <= end + 1e-6:
-            raise ValueError("挂点及其两侧固定直线不可拖动，请选择其它位置")
+            raise ValueError("挂点所在的固定直段不可拖动，请选择卡扣外的位置")
         if end < station:
             low = max(low, end)
         elif start > station:

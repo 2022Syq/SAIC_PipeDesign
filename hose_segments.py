@@ -207,12 +207,12 @@ def build_hose_layout(
             raise ValueError("胶管或铝套超出路线端部，未接受此次修改")
         position_adjusted = abs(preferred_center - requested_center) > 1e-7
         if position_mode != "center" and abs(requested_center - preferred_center) > 1e-7:
-            warnings.append({
+            hard_failures.append({
                 "rule": "hose_position_out_of_bounds",
                 "index": index,
                 "requested_center_s_mm": requested_center,
                 "allowed_center_range_mm": [half_span, path_length - half_span],
-                "action": "clamped_to_route",
+                "action": "reject_fixed_position",
             })
         hose_half = hose_length / 2.0
         chosen_center = preferred_center
@@ -247,6 +247,8 @@ def build_hose_layout(
             {"kind": "hose", "spec_id": hose_spec, "core_spec": core_spec, "start_s": hose_start, "end_s": hose_end, "outer_radius": float(hose["outer_diameter"]) / 2.0},
             {"kind": "sleeve", "spec_id": hose_spec, "core_spec": core_spec, "start_s": hose_end, "end_s": total_end, "outer_radius": sleeve_radius},
         ])
+        for component in components[-3:]:
+            component["entry_index"] = index
         components[-3]["position_mode"] = position_mode
         components[-3]["position_adjusted"] = position_adjusted
         components[-3]["position_s_mm"] = chosen_center

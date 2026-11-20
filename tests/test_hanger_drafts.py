@@ -1,4 +1,4 @@
-"""v3.1 ordered candidate hangers without changing the planner contract."""
+"""Clamp bindings use the ordered pair of measured CATIA candidates."""
 import copy
 from dataclasses import asdict
 import json
@@ -6,102 +6,115 @@ import json
 import pytest
 
 from pipe_config import RunConfig
-from pipe_ui.endpoint_drafts import build_config, from_config, merge_candidates, validate_draft
+from pipe_ui.endpoint_drafts import (
+    build_config, from_config, merge_candidates, migrate_workbench_config,
+    read_workbench_config, validate_draft,
+)
 
 
 def draft():
     return {"candidates": [
-        {"id": name, "name": name, "kind": "point", "point": point}
+        {"id": name, "name": "任意同名点", "kind": "point", "point": point}
         for name, point in [("start", [0, 0, 0]), ("goal", [300, 0, 0]),
                             ("g1", [100, 10, 0]), ("g2", [200, 20, 0])]],
         "pipes": [{"pipe_id": "A", "start_id": "start", "goal_id": "goal",
                    "start_direction": {"mode": "axis", "vector": [1, 0, 0]},
-                   "goal_direction": {"mode": "axis", "vector": [1, 0, 0]},
-                   "hanger_state": "unset", "hanger_ids": []}]}
+                   "goal_direction": {"mode": "axis", "vector": [1, 0, 0]}}]}
 
 
-def test_unset_saves_but_blocks_plan_and_none_is_explicit():
-    value = validate_draft(draft())
-    assert value["pipes"][0]["hanger_state"] == "unset"
-    assert json.loads(json.dumps(value))["pipes"][0]["hanger_ids"] == []
-    with pytest.raises(ValueError, match="明确确认本管无挂点"):
-        build_config(value)
-    value["pipes"][0]["hanger_state"] = "none"
-    assert build_config(value).pipes[0].required_hangers == ()
+def binding(entry="g1", exit="g2"):
+    return {"id": "stable", "name": "卡扣1", "entry_id": entry, "exit_id": exit}
 
 
-def test_candidate_order_is_the_existing_required_hanger_order():
+def test_no_clamps_and_legacy_single_bindings_are_optional():
     value = draft()
-    row = value["pipes"][0]
-    row.update(hanger_state="selected", hanger_ids=["g2", "g1"])
-    row["config"] = {"required_hangers": [{"name": "forged", "point": [999, 0, 0]}]}
-    result = build_config(value).pipes[0].required_hangers
-    assert [(g.name, g.point) for g in result] == [("g2", (200, 20, 0)), ("g1", (100, 10, 0))]
-    row["hanger_ids"].reverse()
-    assert [g.name for g in build_config(value).pipes[0].required_hangers] == ["g1", "g2"]
-    row["hanger_ids"].pop()
-    assert [g.name for g in build_config(value).pipes[0].required_hangers] == ["g1"]
-
-
-@pytest.mark.parametrize("state,ids", [("none", ["g1"]), ("unset", ["g1"]),
-                                     ("selected", []), ("invalid", [])])
-def test_mismatched_states_are_rejected(state, ids):
-    value = draft()
-    value["pipes"][0].update(hanger_state=state, hanger_ids=ids)
-    with pytest.raises(ValueError, match="挂点状态"):
-        validate_draft(value)
-
-
-def test_same_point_is_not_added_twice_but_cross_role_reference_is_allowed():
-    value = draft()
-    value["pipes"][0].update(hanger_state="selected", hanger_ids=["g1", "g1"])
-    with pytest.raises(ValueError, match="不能重复选择"):
-        validate_draft(value)
-    value["pipes"][0]["hanger_ids"] = ["start"]
-    assert validate_draft(value)["pipes"][0]["hanger_ids"] == ["start"]
-
-
-def test_equal_display_names_keep_distinct_hangers():
-    value = draft()
-    for item in value["candidates"][2:]:
-        item["name"] = "任意点"
+    assert build_config(value).pipes[0].clamp_segments == ()
     value["pipes"][0].update(hanger_state="selected", hanger_ids=["g1", "g2"])
-    result = build_config(value).pipes[0].required_hangers
-    assert len({g.name for g in result}) == 2
-    assert result[0].point != result[1].point
+    normalized = validate_draft(value)
+    assert [c["id"] for c in normalized["candidates"]] == ["start", "goal", "g1", "g2"]
+    assert normalized["pipes"][0]["clamp_segments"] == []
+    assert build_config(normalized).pipes[0].required_hangers == ()
 
 
-def test_refresh_updates_measured_hangers_and_retains_missing_as_stale():
+@pytest.mark.parametrize("entry,exit,match", [(None, "g2", "A 入口"), ("g1", None, "B 出口"),
+                                               ("g1", "g1", "重合")])
+def test_partial_or_coincident_saves_but_blocks_only_enabled_pipe(entry, exit, match):
     value = draft()
-    value["pipes"][0].update(hanger_state="selected", hanger_ids=["g1", "g2"])
+    value["pipes"][0]["clamp_segments"] = [binding(entry, exit)]
+    normalized = validate_draft(json.loads(json.dumps(validate_draft(value))))
+    assert normalized["pipes"][0]["clamp_segments"] == [binding(entry, exit)]
+    with pytest.raises(ValueError, match="A 卡扣1.*"+match):
+        build_config(normalized)
+
+
+def test_refresh_remeasures_both_ports_and_preserves_missing_reference_as_stale():
+    value = draft()
+    value["pipes"][0]["clamp_segments"] = [binding()]
     incoming = copy.deepcopy(value["candidates"][:-1])
     incoming[-1]["point"] = [120, 30, 40]
-    result = merge_candidates(value, {"source": {"label": "新来源"}, "candidates": incoming})
-    assert result["pipes"][0]["config"]["required_hangers"][0]["point"] == [120, 30, 40]
+    result = merge_candidates(value, {"candidates": incoming})
+    segment = result["pipes"][0]["config"]["clamp_segments"][0]
+    assert segment["entry"] == [120, 30, 40] and segment["exit"] == [200, 20, 0]
     assert result["binding_refresh"]["stale"] == 1
-    with pytest.raises(ValueError, match="挂点.*来源已失效"):
+    with pytest.raises(ValueError, match="卡扣1 B 出口 来源已失效"):
         build_config(result)
-    result["pipes"][0]["hanger_ids"] = ["g1"]
-    assert build_config(result).pipes[0].required_hangers[0].point == (120, 30, 40)
+    result["pipes"][0]["clamp_segments"][0]["exit_id"] = "goal"
+    assert build_config(result).pipes[0].clamp_segments[0].exit == (300, 0, 0)
 
 
-def test_old_config_and_old_draft_preserve_names_coordinates_and_double_clamps():
-    config = RunConfig.from_dict({"pipes": [
+def old_project():
+    return {"pipes": [
         {"pipe_id": name, "start": [0, y, 0], "goal": [300, y, 0],
          "start_dir": [10, y, 0], "goal_dir": [310, y, 0], "pipe_spec": "metal_9",
-         "required_hangers": [{"name": "G" + name, "point": [150, y, 0]}]}
+         "required_hangers": [{"name": "same-id", "point": [150, y, 0]}]}
         for name, y in [("A", 0), ("B", 30)]], "double_clamps": [
-            {"name": "AB", "pipe_a": "A", "guardian_a": "GA", "pipe_b": "B", "guardian_b": "GB"}]})
-    value = from_config(config)
-    assert all(row["hanger_state"] == "selected" for row in value["pipes"])
-    assert all(next(p for p in value["candidates"] if p["id"] == row["hanger_ids"][0])["legacy"]
-               for row in value["pipes"])
-    assert asdict(build_config(value)) == asdict(config)
-    for row in value["pipes"]:
-        del row["hanger_state"], row["hanger_ids"]
-    value["candidates"] = [item for item in value["candidates"] if ":hanger:" not in item["id"]]
-    assert asdict(build_config(json.loads(json.dumps(value)))) == asdict(config)
-    normalized = validate_draft(value)
-    normalized["pipes"][0].update(hanger_state="none", hanger_ids=[])
-    with pytest.raises(ValueError, match="仍被双管夹.*引用"):
-        build_config(normalized)
+            {"name": "旧夹具", "pipe_a": "A", "guardian_a": "same-id",
+             "pipe_b": "B", "guardian_b": "same-id"}]}
+
+
+def test_old_unpaired_hangers_become_candidates_even_if_old_pair_is_broken():
+    project = old_project()
+    project["double_clamps"][0]["guardian_b"] = "已丢失挂点"
+    config = read_workbench_config(project)
+    normalized = from_config(config)
+    assert normalized["double_clamps"] == []
+    assert [c["point"] for c in normalized["candidates"] if ":hanger:" in c["id"]] == [
+        [150, 0, 0], [150, 30, 0]]
+    assert all(not p.required_hangers and not p.double_clamp_constraints
+               for p in migrate_workbench_config(config).pipes)
+    assert all(not p.clamp_segments for p in build_config(normalized).pipes)
+
+
+def test_only_explicit_pair_is_applied_even_when_local_ids_match_legacy_names():
+    project = old_project()
+    for pipe in project["pipes"]:
+        y = pipe["start"][1]
+        pipe["clamp_segments"] = [{"id": "same-id", "name": "卡扣1", "entry": [100,y,0], "exit": [130,y,0]}]
+    old = RunConfig.from_dict(project)
+    assert not build_config(from_config(old)).double_clamps
+    project["double_clamps"].append({"name": "新夹具", "pipe_a": "A", "clamp_a": "same-id",
+                                     "pipe_b": "B", "clamp_b": "same-id"})
+    config = read_workbench_config(project)
+    migrated = migrate_workbench_config(config)
+    rebuilt = build_config(from_config(config))
+    assert asdict(migrated) == asdict(rebuilt)
+    assert [p.name for p in rebuilt.double_clamps] == ["新夹具"]
+    constraint = rebuilt.pipes[0].double_clamp_constraints[0]
+    assert (constraint["clamp_id"], constraint["other_clamp_id"]) == ("same-id", "same-id")
+    assert (constraint["entry"], constraint["exit"]) == ((100,0,0), (130,0,0))
+    assert (constraint["other_entry"], constraint["other_exit"]) == ((100,30,0), (130,30,0))
+    # Reversed segments still have the same center and cannot define a connector.
+    project["pipes"][1]["clamp_segments"][0].update(entry=[130,0,0], exit=[100,0,0])
+    with pytest.raises(ValueError, match="中点重合"):
+        read_workbench_config(project)
+
+
+def test_malformed_geometry_never_enters_planning_config():
+    value = draft()
+    value["candidates"][-1]["point"] = list(value["candidates"][-2]["point"])
+    value["pipes"][0]["clamp_segments"] = [binding()]
+    with pytest.raises(ValueError, match="重合"):
+        build_config(value)
+    value["pipes"][0]["clamp_segments"].append(binding())
+    with pytest.raises(ValueError, match="编号重复"):
+        validate_draft(value)

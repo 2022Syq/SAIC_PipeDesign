@@ -9,6 +9,7 @@ Outputs:
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import time
@@ -17,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 import settings
+from clamp_geometry import clamp_records, clamp_segment_report
 from common_space import html_aspect_ratio, html_x_range, load_json, load_step_meshes_for_html, save_json
 from hanger_utils import hard_waypoint_report, hanger_distance_report, settings_hanger_points
 from hose_segments import COMPONENT_COLORS as DEFAULT_COMPONENT_COLORS, build_hose_layout
@@ -31,6 +33,16 @@ from main2 import (
 
 ROUTE_COLORS = ["#ef2929", "#111827", "#2563eb", "#16a34a", "#f97316"]
 COMPONENT_COLORS = dict(getattr(settings, "ENGINEERING_COMPONENT_COLORS", DEFAULT_COMPONENT_COLORS))
+
+
+class RouteEngineeringError(RuntimeError):
+    def __init__(self, message, hose_candidate_rejections=None):
+        super().__init__(message)
+        self.hose_candidate_rejections = dict(hose_candidate_rejections or {})
+
+
+class SleeveLayoutSearchError(RouteEngineeringError):
+    """A sleeve check rejected at least one otherwise reconstructible candidate."""
 
 
 def norm(v):
@@ -168,6 +180,115 @@ def _hose_local_clearance_report(
     }
 
 
+def _choose_hose_shape(layout, profile, params, model):
+    """Choose among locally rebuilt material assemblies before publishing the engineered route."""
+    from hose_replanning import iter_hose_candidates, hose_target_report
+    from v3_geometry import sleeve_checks
+    from pipe_ui.editing import ordered_waypoint_report
+
+    targets = params.get("hose_targets", ())
+    prefer = profile["hose_slack_preferred"]
+    required = settings.HOSE_SLACK_RECOMMENDED_MM
+    overrides = params.get("engineering_parameters") or {}
+    ordered = params.get("ordered_waypoints", ())
+    indices = [i for i, c in enumerate(layout["components"]) if c["kind"] == "hose"]
+    for index in indices:
+        base = layout["components"][index]
+        original_valid = hose_target_report(base["segments"][0], targets)["valid"]
+        best = layout if original_valid else None
+        best_slack = base["spline_report"]["slack_mm"] if original_valid else -1.0
+        if original_valid and (not prefer or best_slack >= required):
+            continue
+        segments = layout["engineered_segments"]
+        route = {
+            "segments": segments,
+            "component_segments": layout["components"],
+            "hose_layout": layout,
+            "core_spec": profile["core_spec"],
+            "engineering_parameters": overrides,
+            "bend_radius": next(
+                (
+                    s["radius"]
+                    for c in layout["components"]
+                    if c["kind"] == "aluminum"
+                    for s in c["segments"]
+                    if s["type"] == "arc"
+                ),
+                profile["preferred_bend_radius"],
+            ),
+            "hard_waypoints": params.get("hard_waypoints", ()),
+            "clamp_segments": params.get("clamp_segments", ()),
+            "ordered_waypoints": ordered,
+        }
+        assignment = profile["pipe_segments"][base.get("entry_index", 0)]
+        if not targets:
+            route["fixed_hose_station"] = {
+                key: assignment[key]
+                for key in ("position_s_mm", "position_ratio")
+                if assignment.get(key) is not None
+            }
+        for option in iter_hose_candidates(
+            route,
+            targets=targets,
+            hose_index=index,
+            tolerance=overrides.get("hose_fit_tolerance_mm", 1.0),
+            cancelled=params.get("cancelled"),
+            axis_allowed=(
+                lambda point: _sleeve_axis_distance(
+                    point, model, stop_at_minimum=profile["sleeve_axis_clearance_minimum"]
+                )[0]
+                >= profile["sleeve_axis_clearance_minimum"]
+            )
+            if model is not None
+            else None,
+        ):
+            trial = option["hose_layout"]
+            slack = trial["components"][index]["spline_report"]["slack_mm"]
+            if best is not None and slack <= best_slack + 1e-8:
+                continue
+            segs = option["segments"]
+            if not clamp_segment_report(segs, params.get("clamp_segments"), trial["components"])["valid"]:
+                continue
+            if ordered and not ordered_waypoint_report(segs, ordered, 0.1)["valid"]:
+                continue
+            protected = validate_hard_waypoint_geometry(
+                segs,
+                params.get("hard_waypoints", ()),
+                params.get("hard_waypoint_min_straight_mm", 15.0),
+                tangent_directions=params.get("hard_waypoint_tangent_directions"),
+                tangent_tolerance_deg=params.get("hard_waypoint_tangent_tolerance_deg", 5.0),
+            )
+            if not protected["valid"]:
+                continue
+            sampled = np.asarray(option["engineered_path"])
+            if model is not None:
+                if not clearance_valid_path(model, sampled, params.get("hose_allow_soft", False)):
+                    continue
+                if not _hose_local_clearance_report(sampled, trial, model, params["pipe_radius"], segs)[
+                    "valid"
+                ]:
+                    continue
+            checked = validate_route_constraints(
+                sampled,
+                option,
+                profile,
+                model,
+                trial,
+                metal_segment_groups=[c["segments"] for c in trial["components"] if c["kind"] == "aluminum"],
+                sleeve_specs=sleeve_checks(trial["components"], profile["core_spec"]),
+            )
+            if not checked["valid"]:
+                continue
+            best, best_slack = trial, slack
+            if not prefer or slack >= required:
+                break
+        if best is None:
+            return {**layout,"valid":False,"hard_failures":[*layout["hard_failures"],
+                    {"rule":"hose_targets","reason":"胶管或对应接口无法按序经过指定点"}]}
+        layout = best
+    return layout
+
+
 def _build_hose_layout_for_route(
     sampled_path: np.ndarray,
     pipe_segments,
@@ -186,6 +307,12 @@ def _build_hose_layout_for_route(
         "default_sleeve_radial_clearance_mm": float(getattr(settings, "DEFAULT_SLEEVE_RADIAL_CLEARANCE_MM", 0.0)),
     }
     entries = [dict(item) for item in (pipe_segments or [])]
+    # 100 mm in a saved configuration is a search seed. The newly generated
+    # body must be strictly longer, including in narrow sleeve-placement windows.
+    for item in entries:
+        target = float(item.get("hose_length_mm", item.get("min_length_mm", defaults["default_hose_length_mm"])))
+        if abs(target-100.) <= 1e-7:
+            item["hose_length_mm"] = 100.00001
     overrides = dict(params.get("engineering_parameters") or {})
     core_spec = str(entries[0].get("core_spec", params.get("constraint_profile", {}).get("core_spec", ""))) if entries else ""
     cover_spec = str(entries[0].get("cover_spec", "")) if entries else ""
@@ -199,15 +326,18 @@ def _build_hose_layout_for_route(
     preferred_ratio = params.get("replan_hose_ratio")
     preferred_center = length * (preferred_ratio if preferred_ratio is not None else .5)
 
-    def build_at(center_s: float | None = None) -> dict:
+    reference_intervals = params.get("hose_reference_intervals") or {}
+    clamp_spans = clamp_segment_report(engineered_segments, params.get("clamp_segments"))["segments"]
+
+    def build_at(centers=None, lengths=None, *, fit_slack=True) -> dict:
         nonlocal source_curve
         if cancelled():
             raise RuntimeError("已取消全线重新规划")
         configured = [dict(item) for item in entries]
-        if center_s is not None and len(configured) == 1:
-            item = configured[0]
-            if item.get("position_s_mm") is None and item.get("position_ratio") is None:
-                item["position_s_mm"] = float(center_s)
+        for index, center in (centers or {}).items():
+            configured[index]["position_s_mm"] = float(center)
+        for index, body_length in (lengths or {}).items():
+            configured[index]["hose_length_mm"] = float(body_length)
         layout = build_hose_layout(
             length,
             configured,
@@ -215,6 +345,23 @@ def _build_hose_layout_for_route(
             engineered_segments,
             **defaults,
         )
+        if layout.get("enabled") and any(
+            item["kind"] != "aluminum" and span["valid"]
+            and min(span["exit_s"], item["end_s"]) > max(span["entry_s"], item["start_s"]) + 1e-7
+            for span in clamp_spans for item in layout["components"]
+        ):
+            layout["valid"] = False
+            layout["hard_failures"].append({"rule": "clamp_segment", "reason": "胶管或铝套覆盖卡扣金属直线"})
+            return layout
+        if reference_intervals:
+            hoses = {c["entry_index"]: c for c in layout["components"] if c["kind"] == "hose"}
+            for index, (low, high) in reference_intervals.items():
+                component = hoses.get(index)
+                if not component or component["start_s"] > low+1e-7 or component["end_s"] < high-1e-7:
+                    layout["valid"] = False
+                    layout["hard_failures"].append({"rule": "hose_reference_coverage", "index": index,
+                                                    "source_interval_mm": [low, high]})
+                    return layout
         if layout.get("enabled"):
             try:
                 # These fixed sleeve axes and their adjacent metal do not
@@ -265,6 +412,9 @@ def _build_hose_layout_for_route(
                 layout["valid"] = False
                 layout.setdefault("hard_failures", []).append({"rule": "hose_spline", "reason": str(exc)})
                 return layout
+        if (layout.get("valid") and layout.get("enabled") and params.get("search_hose_shapes")
+                and (params.get("hose_targets") or fit_slack and profile["hose_slack_preferred"])):
+            layout = _choose_hose_shape(layout, profile, params, collision_model)
         final_segments = layout.get("engineered_segments", engineered_segments)
         final_path = sample_engineered_segments(final_segments, step=5.0, arc_step_deg=2.0)
         local = _hose_local_clearance_report(
@@ -290,6 +440,8 @@ def _build_hose_layout_for_route(
                 collision_model, None, metal_segment_groups=[c["segments"] for c in layout["components"]
                 if c["kind"] == "aluminum"], sleeve_specs=sleeves)
             failures = checked["hard_failures"]
+            if not clamp_segment_report(final_segments, params.get("clamp_segments"), layout["components"])["valid"]:
+                failures.append({"rule": "clamp_segment", "reason": "胶管成形后卡扣金属直线不完整"})
             protected = validate_hard_waypoint_geometry(final_segments, params.get("hard_waypoints", []),
                 float(params.get("hard_waypoint_min_straight_mm", 15.)),
                 tangent_directions=params.get("hard_waypoint_tangent_directions"),
@@ -300,48 +452,162 @@ def _build_hose_layout_for_route(
                 from pipe_ui.editing import ordered_waypoint_report
                 if not ordered_waypoint_report(final_segments, ordered, .1)["valid"]:
                     failures.append({"rule": "hose_editor_waypoint", "reason": "胶管成形后途径点超出 0.1 mm 或顺序改变"})
+            if lengths and collision_model is not None and not failures:
+                # Replacing multiple bends can cross the obstacle between two
+                # clear supports. Test the final path before choosing this span.
+                step = float(params.get("collision_sample_step_mm", 8.))
+                path = sample_engineered_segments(final_segments, step=step, arc_step_deg=2.)
+                clearance = joint_validate_path(collision_model, path, sample_step=step)
+                if (clearance["hard_bad_segments"] or clearance["inter_pipe_bad_segments"]
+                        or clearance["soft_bad_segments"] and not params.get("hose_allow_soft", False)):
+                    failures.append({"rule": "hose_route_clearance"})
             layout["hard_failures"].extend(failures)
             layout["valid"] = layout["valid"] and not failures
         return layout
 
     if not entries:
         return build_at()
-    initial = build_at(preferred_center if preferred_ratio is not None else None)
-    if (
-        not initial.get("enabled")
-        or len(entries) != 1
-        or entries[0].get("position_s_mm") is not None
-        or entries[0].get("position_ratio") is not None
-        or (initial.get("valid") and initial.get("local_clearance", {}).get("valid", True))
-    ):
-        initial["position_search"] = {"positions_tested": 1,
+    automatic = [i for i, item in enumerate(entries)
+                 if item.get("position_s_mm") is None and item.get("position_ratio") is None]
+    initial_centers = {i: preferred_center for i in automatic} if preferred_ratio is not None else {}
+    initial = build_at(initial_centers, fit_slack=False)
+    if not initial.get("enabled") or not initial.get("components"):
+        return initial
+
+    from hose_stations import straight_runs, center_intervals, center_choices, clearance_runs, natural_bend_stations
+    from pipe_ui.geometry import RouteCurve
+    if source_curve is None:
+        source_curve = RouteCurve(engineered_segments)
+    runs = straight_runs(source_curve)
+    sleeves = {c["entry_index"]: c for c in initial["components"] if c["kind"] == "sleeve"}
+    hoses = {c["entry_index"]: c for c in initial["components"] if c["kind"] == "hose"}
+    spans, backs, ranges, refined_ranges = {}, {}, {}, {}
+    axis_cache = {}
+    minimum = float(profile.get("sleeve_axis_clearance_minimum", settings.ALUMINUM_SLEEVE_AXIS_CLEARANCE_MINIMUM))
+    axis_step = min(5., max(.5, min(c["length_mm"] for c in sleeves.values())))
+
+    def axis_windows(index):
+        if index not in axis_cache:
+            start, end = runs[index][:2]
+            if cancelled():
+                raise RuntimeError("已取消全线重新规划")
+            axis_cache[index] = [(start, end)] if collision_model is None else clearance_runs(source_curve, start, end,
+                lambda point: _sleeve_axis_distance(point, collision_model, stop_at_minimum=minimum)[0],
+                minimum, axis_step)
+        return axis_cache[index]
+
+    for i, item in enumerate(entries):
+        sleeve = sleeves[i]["length_mm"]
+        # Material lengths already validated by build_hose_layout. A fitted
+        # Connect, if present on a failed layout, may have a different length.
+        hose = float(item.get("hose_length_mm", item.get("min_length_mm", item.get(
+            "hose_length_requirement_mm", defaults["default_hose_length_mm"]))))
+        spans[i] = hose/2.+sleeve
+        back_spec = core_spec if core_spec == "metal_19_05" else item["cover_spec"]
+        limits = _sleeve_back_length_limits(profile, back_spec)
+        backs[i] = float(limits[1]) if limits else 0.
+    fixed = {i: hoses[i]["position_s_mm"] for i in hoses if i not in automatic}
+    bends = [(source_curve.marks[b["first_segment"]], source_curve.marks[b["last_segment"]+1], b["angle_deg"])
+             for b in physical_bends(engineered_segments)] if params.get("search_hose_shapes") else []
+    # First try the original turning portions. Only explicit slack or drag
+    # requests may subsequently change adjacent metal to create a different bend.
+    natural = None
+    tested_natural = 0
+    if bends and not params.get("hose_targets"):
+        choices = {}
+        for i in range(len(entries)):
+            sleeve = sleeves[i]["length_mm"]
+            choices[i] = natural_bend_stations(source_curve, runs, bends, 2*(spans[i]-sleeve),
+                sleeve, backs[i], preferred_center, axis_windows=axis_windows, reference=reference_intervals.get(i),
+                fixed_center=fixed.get(i), prefer_slack=settings.HOSE_SLACK_RECOMMENDED_MM
+                if profile["hose_slack_preferred"] else 0.)
+        # Start at the best natural station for each hose. Also allow other
+        # assignments to stay where they are when only one can take a bend.
+        defaults_at = {i: (None, hoses[i]["position_s_mm"], 2*(spans[i]-sleeves[i]["length_mm"]), 0)
+                       for i in choices}
+        sets = [tuple(items[0] if items else defaults_at[i] for i, items in choices.items())]
+        for i, items in choices.items():
+            sets.extend(tuple(option if i == j else defaults_at[j] for j in choices) for option in items)
+        seen_natural = set()
+        for selection in sets:
+            key = tuple((round(s[1], 6), round(s[2], 6)) for s in selection)
+            if key in seen_natural or not any(s[3] for s in selection):
+                continue
+            seen_natural.add(key)
+            centers = {i: s[1] for i, s in enumerate(selection) if i in automatic}
+            lengths = {i: s[2] for i, s in enumerate(selection)}
+            candidate = build_at(centers, lengths, fit_slack=False)
+            tested_natural += 1
+            if not candidate["valid"]:
+                continue
+            bodies = [c for c in candidate["components"] if c["kind"] == "hose"]
+            if any(c["spline_report"]["is_straight"] for c in bodies if selection[c["entry_index"]][3]):
+                continue
+            # Preserve explicitly selected final material stations. Source
+            # arclength can shorten slightly after the native curve is fitted.
+            requested = {i: (entries[i]["position_s_mm"] if entries[i].get("position_s_mm") is not None else
+                             candidate["path_length_mm"]*entries[i]["position_ratio"]) for i in fixed}
+            if any(abs(requested[c["entry_index"]]-(c["start_s"]+c["end_s"])/2) > .1
+                   for c in bodies if c["entry_index"] in fixed):
+                continue
+            slack = min(c["spline_report"]["slack_mm"] for c in bodies)
+            if natural is None or slack > natural[0]:
+                natural = (slack, candidate, selection, centers, lengths)
+            if not profile["hose_slack_preferred"] or slack >= settings.HOSE_SLACK_RECOMMENDED_MM:
+                break
+        if natural:
+            slack, selected, selection, centers, lengths = natural
+            if profile["hose_slack_preferred"] and slack < settings.HOSE_SLACK_RECOMMENDED_MM:
+                shaped = build_at(centers, lengths)
+                if shaped["valid"]:
+                    selected = shaped
+            changed_metal = sum(len(physical_bends(c["segments"])) for c in selected["components"]
+                                if c["kind"] == "aluminum") > len(bends)-sum(s[3] for s in selection)
+            selected["position_search"] = {"termination": "slack_reshape" if changed_metal else "natural_bend",
+                "positions_tested": tested_natural+1, "source_bends_replaced": sum(s[3] for s in selection),
+                "source_length_mm": sum(s[2] for s in selection if s[3])}
+            for component in selected["components"]:
+                if component.get("entry_index") in automatic:
+                    component["position_mode"] = "auto_search"
+            return selected
+
+    if profile["hose_slack_preferred"] and initial.get("valid") and params.get("search_hose_shapes"):
+        initial = build_at(initial_centers)
+    if not automatic or initial.get("valid"):
+        initial["position_search"] = {"positions_tested": tested_natural+1,
             "termination": "accepted" if initial.get("valid") else "fixed_or_unavailable_layout"}
         return initial
 
-    item = entries[0]
-    hose_length = float(item.get("hose_length_mm", item.get("min_length_mm", defaults["default_hose_length_mm"])))
-    sleeve_length = float(item.get("sleeve_length_mm", defaults["default_sleeve_length_mm"]))
-    half_span = (hose_length + 2.0 * sleeve_length) / 2.0
-    if length < 2.0 * half_span:
-        return initial
-    step = max(5.0, min(10.0, length / 80.0))
-    centers = np.arange(half_span, length - half_span + 1e-6, step)
-    centers = np.unique(np.append(centers, preferred_center))
-    candidates = []
-    # Include exact boundaries of eligible straight sleeves; a fixed 10 mm grid
-    # can miss a short valid placement interval entirely.
-    marks = np.r_[0., np.cumsum([engineered_segment_length(s) for s in engineered_segments])]
-    centers = np.unique(np.r_[centers, marks+half_span, marks-half_span])
-    centers = centers[(centers >= half_span) & (centers <= length-half_span)]
-    for center in sorted(centers, key=lambda c: abs(c-preferred_center)):
-        if abs(center-preferred_center) <= 1e-7:
-            continue
-        candidate_layout = build_at(float(center))
-        candidates.append((float(center), candidate_layout))
-        if candidate_layout.get("valid"):
-            break
-    def layout_score(value):
-        _center, layout = value
+    for i in range(len(entries)):
+        sleeve = sleeves[i]["length_mm"]
+        hose = 2*(spans[i]-sleeve)
+        ranges[i] = center_intervals(runs, hose, sleeve, backs[i], reference_intervals.get(i))
+        if collision_model is not None and i in automatic:
+            refined_ranges[i] = center_intervals(runs, hose, sleeve, backs[i], reference_intervals.get(i), axis_windows)
+
+    def placements(remaining, chosen, options):
+        if cancelled():
+            raise RuntimeError("已取消全线重新规划")
+        if not remaining:
+            yield {i: chosen[i] for i in automatic}
+            return
+        index, *rest = remaining
+        windows = options[index]
+        for span in clamp_spans:
+            if span["valid"]:
+                windows = [(a, b) for lo, hi in windows
+                           for a, b in ((lo, min(hi, span["entry_s"]-spans[index])),
+                                        (max(lo, span["exit_s"]+spans[index]), hi)) if a <= b]
+        for other, center in chosen.items():
+            # Both sleeves may measure the same intervening straight metal.
+            distance = spans[index]+spans[other]+max(backs[index], backs[other])
+            windows = [(a, b) for lo, hi in windows
+                       for a, b in ((lo, min(hi, center-distance)), (max(lo, center+distance), hi))
+                       if a <= b]
+        for center in center_choices(windows, preferred_center, spans[index], length):
+            yield from placements(rest, {**chosen, index: center}, options)
+
+    def layout_score(layout):
         hose_radius_failures = [
             item for item in layout.get("hard_failures", [])
             if item.get("rule") == "hose_bend_radius"
@@ -354,25 +620,46 @@ def _build_hose_layout_for_route(
         local_margin = float(margin) if margin is not None else float("inf")
         return (int(bool(layout.get("valid"))), -len(layout.get("hard_failures", [])), radius_margin, local_margin)
 
-    best_center, best_layout = max([(preferred_center, initial), *candidates], key=layout_score)
-    rejected = {}
-    for _, tested in [(preferred_center, initial), *candidates]:
+    best_centers, best_layout = {}, initial
+    rejected, count = {}, tested_natural
+
+    def record(tested):
+        nonlocal count
+        count += 1
         for failure in tested.get("hard_failures", []):
             rule = failure.get("rule", "unknown")
             rejected[rule] = rejected.get(rule, 0)+1
-    best_layout["position_search"] = {"positions_tested": len(candidates)+1,
+
+    record(initial)
+    seen = {tuple(preferred_center for _ in automatic)}
+    for options in ([refined_ranges, ranges] if refined_ranges else [ranges]):
+        for centers in placements(automatic, fixed, options):
+            key = tuple(centers[i] for i in automatic)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate = build_at(centers)
+            record(candidate)
+            if layout_score(candidate) > layout_score(best_layout):
+                best_centers, best_layout = centers, candidate
+            if candidate.get("valid"):
+                break
+        if best_layout.get("valid"):
+            break
+    best_layout["position_search"] = {"positions_tested": count,
         "rejection_counts": rejected,
         "termination": "accepted" if best_layout.get("valid") else "positions_exhausted"}
-    requested_center = preferred_center
-    if abs(best_center - requested_center) > 1e-6:
+    for index, best_center in best_centers.items():
+        if abs(best_center-preferred_center) <= 1e-6:
+            continue
         best_layout.setdefault("warnings", []).append({
             "rule": "hose_position_auto_shifted",
-            "requested_center_s_mm": requested_center,
+            "index": index, "requested_center_s_mm": preferred_center,
             "selected_center_s_mm": best_center,
             "action": "shifted_for_bend_radius_and_clearance",
         })
         for component in best_layout.get("components", []):
-            if component.get("position_mode") == "manual_s":
+            if component.get("entry_index") == index and component.get("position_mode") == "manual_s":
                 component["position_mode"] = "auto_search"
     return best_layout
 
@@ -452,6 +739,7 @@ def active_constraint_profile(spec_id: str | None = None, envelope_radius: float
         "core_outer_radius": float(overrides.get("metal_outer_diameter", spec["outer_diameter"])) / 2.0,
         "straight_recommended": straight_recommended or None,
         "straight_minimum": straight_minimum or None,
+        "hose_slack_preferred": overrides.get("hose_slack_preferred", False),
         "bend_angle_recommended": float(overrides.get("bend_angle_recommended", getattr(settings, "BEND_ANGLE_RECOMMENDED_DEG", 10.0))),
         "bend_angle_minimum": float(overrides.get("bend_angle_minimum", getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0))),
         "bend_angle_maximum": bend_angle_maximum,
@@ -577,13 +865,29 @@ def _sleeve_axis_distance(point, collision_model, *, stop_at_minimum=None):
     global minimum. The complete final report calls this without an early stop.
     """
     best, best_name = float("inf"), None
+    if not hasattr(collision_model, "_sleeve_obstacles"):
+        collision_model._sleeve_obstacles = {}
     for values, sections, axis, planar in (
         (collision_model.x_values, collision_model.x_sections, 0, (1, 2)),
         (collision_model.y_values, collision_model.y_sections, 1, (0, 2)),
     ):
         index = int(np.argmin(np.abs(values-float(point[axis]))))
         point_2d = [float(point[planar[0]]), float(point[planar[1]])]
-        for component in sections[index].get("raw", {}).get("hard_obstacle_section_lines", []):
+        key = axis, index
+        if key not in collision_model._sleeve_obstacles:
+            obstacles = []
+            for component in sections[index].get("raw", {}).get("hard_obstacle_section_lines", []):
+                lines = [np.asarray(line, dtype=float) for line in component.get("lines", []) if len(line) >= 2]
+                if not lines:
+                    obstacles.append(component)
+                    continue
+                starts = np.concatenate([line[:-1] for line in lines])
+                delta = np.concatenate([np.diff(line, axis=0) for line in lines])
+                squares = np.einsum("ij,ij->i", delta, delta)
+                inverse = np.divide(1., squares, out=np.zeros_like(squares), where=squares >= 1e-12)
+                obstacles.append({**component, "_distance_segments": (starts, delta, inverse)})
+            collision_model._sleeve_obstacles[key] = obstacles
+        for component in collision_model._sleeve_obstacles[key]:
             distance = (distance_to_component_lines(point_2d, component) if stop_at_minimum is None else
                         distance_to_component_lines(point_2d, component, stop_at_minimum=stop_at_minimum))
             if distance < best:
@@ -610,6 +914,12 @@ def validate_route_constraints(
     if hose_layout:
         hard_failures.extend(hose_layout.get("hard_failures", []))
         warnings.extend(hose_layout.get("warnings", []))
+        if profile.get("hose_slack_preferred", False):
+            for component in hose_layout.get("components", []):
+                slack = component.get("spline_report", {}).get("slack_mm")
+                if component["kind"] == "hose" and slack is not None and slack < settings.HOSE_SLACK_RECOMMENDED_MM:
+                    warnings.append({"rule": "hose_slack", "actual_mm": slack,
+                                     "recommended_mm": settings.HOSE_SLACK_RECOMMENDED_MM})
 
     # Manual editing replaces metal with local hose/sleeve intervals. Its metal
     # checks must use those actual intervals rather than the continuous planner core.
@@ -983,7 +1293,7 @@ def collision_constrained_control_path(
     points = remove_close_points(np.asarray(candidates, dtype=float), 1e-6)
     max_control_points = max(2, int(max_control_points))
     if len(points) < 2:
-        raise RuntimeError("not enough control-point candidates")
+        raise RouteEngineeringError("控制点不足，无法重建工程曲线。")
 
     # dp[(count, end_index)] = (length, previous_index)
     dp: dict[tuple[int, int], tuple[float, int | None]] = {(1, 0): (0.0, None)}
@@ -1015,9 +1325,7 @@ def collision_constrained_control_path(
         if (count, target) in dp
     ]
     if not feasible:
-        raise RuntimeError(
-            f"no clearance-safe control path exists with at most {max_control_points} control points"
-        )
+        raise RouteEngineeringError(f"在最多 {max_control_points} 个控制点内未找到符合净距的路线。")
     _cost, count = min(feasible)
     indices = [target]
     end = target
@@ -1164,6 +1472,7 @@ def fillet_corner(
     max_arc_deg: float,
     sample_deg: float,
     minimum_straight_mm: float = 5.0,
+    clamp_side=None,
 ):
     p0 = np.asarray(prev_pt, dtype=float)
     p1 = np.asarray(vertex, dtype=float)
@@ -1199,7 +1508,8 @@ def fillet_corner(
     # example a 30 mm tangent anchor with an R15 bend).  A fixed residual is
     # easier to audit and leaves the hard-waypoint bridge untouched.
     minimum_straight = max(float(minimum_straight_mm), 0.0)
-    max_d = min(len_in, len_out) - minimum_straight
+    max_d = min(len_in - (0. if clamp_side == "incoming" else minimum_straight),
+                len_out - (0. if clamp_side == "outgoing" else minimum_straight))
     if preferred_d > max_d + 1e-6:
         raise UniformBendRadiusError(
             "uniform bend radius cannot fit corner: "
@@ -1615,6 +1925,56 @@ def _adaptive_radius_candidates(
     return sorted({round(value, 6) for value in values if value >= minimum_radius - 1e-9}, reverse=True)
 
 
+def _clamp_tangent_controls(guide, clamps, radius):
+    """Move virtual corner intersections so the fillets meet each measured end.
+
+    In the plane of the incoming point and clamp axis, a circle tangent at
+    the measured end has a known center. The nearer forward tangent from the
+    neighboring control intersects that axis at the computed setback.
+    """
+    controls = guide.copy()
+    ends = []
+    sides = {}
+    cursor = 0
+    for item in clamp_records(clamps):
+        a, b = np.asarray(item["entry"]), np.asarray(item["exit"])
+        axis = norm(b-a)
+        index = next((i for i in range(cursor, len(guide)-1)
+                      if dist(guide[i], a) < 1e-6 and dist(guide[i+1], b) < 1e-6), None)
+        if index is None:
+            raise UniformBendRadiusError(f"导线未保留卡扣 {item['name']} 的有向直线")
+        if index > 0:
+            ends.append((index, index-1, a, axis))
+            sides[index] = "outgoing"
+        if index+2 < len(guide):
+            ends.append((index+1, index+2, b, -axis))
+            sides[index+1] = "incoming"
+        cursor = index+1
+
+    # Neighboring clamps can share an approach line. Recompute its two
+    # tangent intersections together, then certify on the resulting arcs.
+    for _ in range(40):
+        change = 0.
+        for index, neighbor, measured, axis in ends:
+            delta = controls[neighbor] - measured
+            x = float(np.dot(delta, axis))
+            h = float(np.linalg.norm(delta-x*axis))
+            if h < 1e-8 and x < 0:
+                setback = 0.
+            else:
+                # Distance squared from the external point to its tangency.
+                discriminant = x*x + h*h - 2*radius*h
+                if discriminant <= 0 or np.sqrt(discriminant)-x <= 1e-10:
+                    raise UniformBendRadiusError("卡扣端点附近空间无法容纳相切圆弧")
+                setback = radius*h/(np.sqrt(discriminant)-x)
+            vertex = measured - setback*axis
+            change = max(change, dist(controls[index], vertex))
+            controls[index] = vertex
+        if change < 1e-7:
+            return controls, sides
+    raise UniformBendRadiusError("相邻卡扣之间无法形成指定半径的相切连接")
+
+
 def build_line_arc_route(
     guide: np.ndarray,
     radius: float,
@@ -1628,6 +1988,8 @@ def build_line_arc_route(
     protected_tangent_directions=None,
     protected_tangent_tolerance_deg: float = 5.0,
     positional_points=(),
+    hose_bends=(),
+    clamp_segments=(),
 ):
     guide = _insert_hard_waypoint_bridges(
         guide,
@@ -1648,6 +2010,9 @@ def build_line_arc_route(
             continue
         half = min(max(radius, 2*minimum_straight_mm), .45 * min(dist(left, point), dist(right, point)))
         guide = np.vstack([guide[:index], point-direction*half, point+direction*half, guide[index+1:]])
+    clamp_sides = {}
+    if clamp_segments:
+        guide, clamp_sides = _clamp_tangent_controls(guide, clamp_segments, radius)
     segments = []
     sampled = [guide[0]]
     current = guide[0]
@@ -1660,14 +2025,19 @@ def build_line_arc_route(
     required_corner_angle = max(0.0, min(180.0, float(min_corner_angle_deg)))
     min_corner_angle = 180.0
     corner_angle_violations = []
+    reference_intervals = {}
+    hose_corners = {tuple(point): (entry, bend_radius) for entry, point, bend_radius in hose_bends}
+    matched_corners = set()
 
     for i in range(1, len(guide) - 1):
         included_angle = corner_included_angle_deg(guide[i - 1], guide[i], guide[i + 1])
-        min_corner_angle = min(min_corner_angle, included_angle)
         protected = any(dist(guide[i], point) <= 1e-6 for point in (protected_points or []))
+        hose_corner = hose_corners.get(tuple(guide[i]))
+        if hose_corner is None:
+            min_corner_angle = min(min_corner_angle, included_angle)
         physical_turn = turn_angle_degrees(guide[i - 1], guide[i], guide[i + 1])
         # Do not allow a large-turn exception to bypass the physical maximum.
-        if not protected and included_angle + 1e-6 < required_corner_angle:
+        if not protected and hose_corner is None and included_angle + 1e-6 < required_corner_angle:
             corner_angle_violations.append({
                 "index": int(i),
                 "angle_deg": float(included_angle),
@@ -1679,8 +2049,9 @@ def build_line_arc_route(
         # 首末锚点也必须圆角，否则 30 mm 方向直线与后续导引线之间会留下尖角。
         # 圆角沿已有端部直线切入，不移动端点，也不改变其切向。
         fillet = None if protected else fillet_corner(
-            guide[i - 1], guide[i], guide[i + 1], radius, max_arc_deg, sample_deg,
+            guide[i - 1], guide[i], guide[i + 1], hose_corner[1] if hose_corner else radius, max_arc_deg, sample_deg,
             minimum_straight_mm,
+            **({"clamp_side": clamp_sides[i]} if i in clamp_sides else {}),
         )
         if fillet is None:
             if dist(current, guide[i]) > 1e-6:
@@ -1691,10 +2062,19 @@ def build_line_arc_route(
 
         t1 = fillet["tangent_in"]
         t2 = fillet["tangent_out"]
+        if (hose_bends or clamp_segments) and np.dot(t1-current, guide[i]-guide[i-1]) < -1e-6:
+            raise UniformBendRadiusError("相邻圆角切点次序重叠")
         if dist(current, t1) > 1e-6:
             segments.append({"type": "line", "start": current.tolist(), "end": t1.tolist()})
             sampled.append(t1)
 
+        if hose_corner is not None:
+            station = sum(engineered_segment_length(piece) for piece in segments)
+            arc_length = sum(engineered_segment_length(piece) for piece in fillet["arc_segments"])
+            entry_index = hose_corner[0]
+            first_station = reference_intervals.get(entry_index, (station,))[0]
+            reference_intervals[entry_index] = (first_station, station + arc_length)
+            matched_corners.add(tuple(guide[i]))
         segments.extend(fillet["arc_segments"])
         for p in fillet["samples"][1:]:
             sampled.append(p)
@@ -1702,8 +2082,11 @@ def build_line_arc_route(
         arc_count += len(fillet["arc_segments"])
         turn_count += 1
         reduced_count += int(fillet["radius_reduced"])
-        max_turn = max(max_turn, fillet["turn_angle_deg"])
+        if hose_corner is None:
+            max_turn = max(max_turn, fillet["turn_angle_deg"])
 
+    if len(matched_corners) != len(hose_bends):
+        raise UniformBendRadiusError("固定点或退化折角不能用于分配胶管弯曲段")
     if dist(current, guide[-1]) > 1e-6:
         segments.append({"type": "line", "start": current.tolist(), "end": guide[-1].tolist()})
         sampled.append(guide[-1])
@@ -1726,6 +2109,7 @@ def build_line_arc_route(
         "min_corner_angle_deg": float(min_corner_angle),
         "required_min_corner_angle_deg": float(required_corner_angle),
         "corner_angle_valid": len(corner_angle_violations) == 0,
+        "hose_reference_intervals": reference_intervals,
         "corner_angle_violations": corner_angle_violations,
         "protected_waypoint_geometry": protected_report,
     }
@@ -1750,6 +2134,19 @@ def sampled_path(path: list[list[float]], step: float) -> list[list[float]]:
 
 
 def distance_to_component_lines(yz, comp: dict, *, stop_at_minimum=None) -> float:
+    prepared = comp.get("_distance_segments")
+    if prepared is not None:
+        starts, delta, inverse = prepared
+        relative = yz - starts
+        fraction = np.clip(np.einsum("ij,ij->i", relative, delta) * inverse, 0., 1.)
+        residual = relative - delta * fraction[:, None]
+        distances = np.sqrt(np.einsum("ij,ij->i", residual, residual))
+        if stop_at_minimum is not None:
+            # Keep the same first witness and segment order as the scalar path.
+            witnesses = np.flatnonzero(distances < stop_at_minimum)
+            if witnesses.size:
+                return float(distances[witnesses[0]])
+        return float(distances.min())
     best = 1e18
     for line in comp.get("lines", []):
         for a, b in zip(line[:-1], line[1:]):
@@ -2061,6 +2458,84 @@ def build_component_geometry(sampled: np.ndarray, engineered_segments: list[dict
     return result
 
 
+def _hose_bend_assignments(control, entries, fixed_points, profile):
+    """Generate reference fillets wholly inside the configured flexible bodies.
+
+    For a turn of theta radians, R*theta is the arc length and
+    R*tan(theta/2) is the tangent setback. Both sleeves and their metal
+    back lengths must fit beyond these tangencies on their respective legs.
+    """
+    groups = []
+    for entry_index, entry in enumerate(entries):
+        length = float(entry.get("hose_length_mm", entry.get("min_length_mm", settings.DEFAULT_HOSE_LENGTH_MM)))
+        sleeve = float(entry.get("sleeve_length_mm", settings.DEFAULT_ALUMINUM_SLEEVE_LENGTH_MM))
+        limit = float(entry["minimum_bend_radius_mm"])
+        spec = profile["core_spec"] if profile["core_spec"] == "metal_19_05" else entry["cover_spec"]
+        limits = _sleeve_back_length_limits(profile, spec)
+        reserve = sleeve + (limits[1] if limits else 0.)
+        options = []
+        eligible = {}
+        for index in range(1, len(control)-1):
+            point = control[index]
+            if any(dist(point, protected) < 1e-6 for protected in fixed_points):
+                continue
+            angle = math.radians(turn_angle_degrees(*control[index-1:index+2]))
+            if not 1e-4 < angle < math.pi - 1e-4:
+                continue
+            eligible[index] = angle
+            room = min(dist(control[index-1], point), dist(point, control[index+1])) - reserve
+            room_cap = room/math.tan(angle/2)
+            if room_cap <= limit:
+                continue
+            # A short saved seed can be too short even for a circular turn at
+            # R=3D. Allow a larger reference in the available support space.
+            upper = min(max(length/angle, 1.25*limit), room_cap)
+            # Try the smoothest fit first, then radii with more tangent room.
+            radii = [upper, (upper+limit)/2, limit + (upper-limit)/4]
+            for bend_radius in radii:
+                options.append(((entry_index, tuple(point), bend_radius),))
+        # A single planar flex body can span successive corners. Internal
+        # tangencies share a leg; only the two outside legs carry sleeves.
+        for first in eligible:
+            a, b, c = control[first-1:first+2]
+            normal = norm(np.cross(b-a, c-b))
+            k_first = math.tan(eligible[first]/2.)
+            k_prev = k_first
+            span = 0.
+            coefficient = eligible[first]
+            room_cap = (dist(a, b)-reserve)/k_first
+            for last in range(first+1, len(control)-1):
+                if last not in eligible or abs(np.dot(control[last+1]-a, normal)) > 1e-6:
+                    break
+                k = math.tan(eligible[last]/2.)
+                internal_leg = dist(control[last-1], control[last])
+                span += internal_leg
+                room_cap = min(room_cap, internal_leg/(k_prev+k))
+                if room_cap <= limit:
+                    break
+                # Enclosing length = internal legs minus their two setbacks
+                # per leg, plus the developed lengths of all the reference arcs.
+                coefficient += eligible[last]-k_prev-k
+                k_prev = k
+                lower = limit
+                upper = min(room_cap, (dist(control[last], control[last+1])-reserve)/k)
+                if coefficient > 1e-9:
+                    upper = min(upper, max((length-span)/coefficient, 1.25*limit))
+                if upper > lower:
+                    for radius in (upper, (lower+upper)/2):
+                        options.append(tuple((entry_index, tuple(q), radius) for q in control[first:last+1]))
+        if options:
+            groups.append(options)
+    # Most problems need only one flexible bend. Several separately
+    # configured hoses can each take a turn when that is required.
+    for count in range(1, len(groups)+1):
+        for group in itertools.combinations(groups, count):
+            for assignments in itertools.product(*group):
+                choices = tuple(itertools.chain.from_iterable(assignments))
+                if len({point for _, point, _ in choices}) == len(choices):
+                    yield choices
+
+
 def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     from v3_geometry import sleeve_checks
     route_name = source_route.get("name", "route")
@@ -2074,6 +2549,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     ordered = params.get("ordered_waypoints", [])
     editor_points = [np.asarray(p["point"], dtype=float) for p in ordered if p["source"] == "editor"]
     required_points = [np.asarray(p["point"], dtype=float) for p in ordered] if ordered else hard_points
+    clamps = clamp_records(params.get("clamp_segments"))
+    clamp_ends = [np.asarray(item[key]) for item in clamps for key in ("entry", "exit")]
+    required_points = [*required_points, *clamp_ends]
     cancelled = params.get("cancelled", lambda: False)
     if ordered:
         from pipe_ui.editing import ordered_waypoint_report
@@ -2147,9 +2625,11 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     max_turn_count = max(1, int(params["max_turn_count"]))
     collision_model = params.get("collision_model")
     allow_soft = bool(source_route.get("allow_soft", False))
-    if ordered:
-        # Search already simplified each leg without crossing a required point.
-        # Simplifying the entire guide here could undo a necessary detour.
+    params = {**params, "search_hose_shapes": True, "hose_allow_soft": allow_soft}
+    keep_controls = bool(ordered or clamps or params.get("preserve_corridor_controls"))
+    if keep_controls:
+        # These legs preserve ordered points or explicitly leave room between
+        # metal bends and sleeves. Simplifying them could remove that room.
         control = guide.copy()
     elif protected:
         start = guide[0]
@@ -2164,7 +2644,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         middle_start = start_count - 1
         middle_end = len(guide) - goal_count
         middle_candidates = remove_close_points(guide[middle_start:middle_end + 1], 1e-6)
-        if collision_model is not None:
+        if len(middle_candidates) == 1:
+            middle_control = middle_candidates
+        elif collision_model is not None:
             middle_control = collision_constrained_control_path(
                 middle_candidates, max_turn_count + 2, collision_model, allow_soft
             )
@@ -2220,7 +2702,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     if len(fallback_control) <= max_turn_count + 2 and not np.array_equal(control_options[0], fallback_control):
         control_options.append(fallback_control)
     control_options = [
-        option if ordered else adjust_endpoint_small_turns(option, float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
+        option if keep_controls else adjust_endpoint_small_turns(option, float(getattr(settings, "BEND_ANGLE_MINIMUM_DEG", 5.0)))
         for option in control_options
     ]
 
@@ -2231,6 +2713,8 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
     radius_search = []
     radius_candidates = []
     rejection_counts = {}
+    sleeve_layout_rejected = False
+    tried_reference_curves = set()
     # Preserve existing successful geometry: exhaust the original candidate
     # order and radii before considering any additional endpoint dogleg.
     control_search = [(control, recovery) for recovery in (False, True) for control in control_options]
@@ -2248,7 +2732,9 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
             params.get("hard_waypoint_tangent_directions"),
         )
         if adaptive:
-            radius_values = adaptive
+            # In material recovery a large corner may be entirely flexible.
+            # Try the specified metal tooling first, then the remaining radii.
+            radius_values = list(dict.fromkeys([*radii, *adaptive])) if params.get("hose_bend_search") else adaptive
         radius_candidates.extend(float(value) for value in radius_values)
         for radius in radius_values:
             if cancelled():
@@ -2264,7 +2750,19 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                 repair_large_turns=repair_large_turns,
                 maximum_turn_deg=constraint_profile["bend_angle_maximum"],
             )
-            for transition_control in transition_controls:
+            def bend_options(transition):
+                if not params.get("hose_bend_search"):
+                    yield ()
+                    if not any(turn_angle_degrees(*transition[i-1:i+2]) > constraint_profile["bend_angle_maximum"]+1e-6
+                               for i in range(1, len(transition)-1)):
+                        return
+                yield from _hose_bend_assignments(transition, constraint_profile["pipe_segments"],
+                                                  required_points, constraint_profile)
+
+            candidates = ((transition, bends) for transition in transition_controls for bends in bend_options(transition))
+            for transition_control, hose_bends in candidates:
+                if cancelled():
+                    raise RuntimeError("已取消全线重新规划")
                 try:
                     candidate = build_line_arc_route(
                         transition_control,
@@ -2289,13 +2787,26 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                             params.get("hard_waypoint_tangent_tolerance_deg", 5.0)
                         ),
                         positional_points=editor_points,
+                        **({"clamp_segments": clamps} if clamps else {}),
+                        **({"hose_bends": hose_bends} if hose_bends else {}),
                     )
                 except UniformBendRadiusError:
                     # A corner that cannot fit this one radius invalidates the
-                    # complete candidate. Try another global radius or the
-                    # endpoint-transition variant; never mix radii.
+                    # complete candidate. All remaining metal uses one radius.
                     continue
+                if hose_bends:
+                    # A different trial metal radius can produce exactly the
+                    # same reference if every affected corner is inside a hose.
+                    reference_key = (tuple((s["type"], tuple(s["start"]), tuple(s["end"]),
+                                            tuple(s.get("center", ()))) for s in candidate["segments"]),
+                                     tuple(sorted(candidate["hose_reference_intervals"].items())))
+                    if reference_key in tried_reference_curves:
+                        continue
+                    tried_reference_curves.add(reference_key)
                 if not candidate["corner_angle_valid"] or not candidate["protected_waypoint_geometry"]["valid"]:
+                    continue
+                if not clamp_segment_report(candidate["segments"], clamps)["valid"]:
+                    rejection_counts["clamp_segment"] = rejection_counts.get("clamp_segment", 0) + 1
                     continue
                 if ordered and not ordered_waypoint_report(candidate["segments"], ordered, .1)["valid"]:
                     rejection_counts["editor_waypoint"] = rejection_counts.get("editor_waypoint", 0) + 1
@@ -2304,7 +2815,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     joint_validate_path(
                         collision_model, candidate["sampled_path"], sample_step=collision_sample_step
                     )
-                    if collision_model is not None else None
+                    if collision_model is not None and not hose_bends else None
                 )
                 clearance_ok = collision_report is None or (
                     collision_report["hard_bad_segments"] == 0
@@ -2316,7 +2827,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     route_start_dir - route_start,
                     route_goal_dir - route_goal,
                 )
-                if ordered and (not clearance_ok or not geometry_report["valid"]):
+                if (keep_controls or hose_bends) and (not clearance_ok or not geometry_report["valid"]):
                     reason = "environment_or_pipe_clearance" if not clearance_ok else "geometry_continuity"
                     rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
                     continue
@@ -2325,12 +2836,18 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     constraint_profile.get("pipe_segments", []),
                     getattr(settings, "PIPE_SPECS", {}),
                     candidate["segments"],
-                    params,
+                    {**params, "hose_reference_intervals": candidate["hose_reference_intervals"]} if hose_bends else params,
                     collision_model,
                 )
                 if not hose_layout.get("valid"):
+                    # Include all positions, even if the chosen diagnostic
+                    # layout reports a different failure from other positions.
+                    position_rules = hose_layout.get("position_search", {}).get("rejection_counts", {})
+                    sleeve_layout_rejected |= any(rule.startswith("aluminum_sleeve_") for rule in position_rules)
                     for failure in hose_layout.get("hard_failures", []):
                         reason = failure.get("reason") or failure.get("rule", "hose_layout")
+                        sleeve_layout_rejected |= (failure.get("rule", "").startswith("aluminum_sleeve_")
+                                                   or "铝套" in reason)
                         rejection_counts[reason] = rejection_counts.get(reason, 0)+1
                     continue
                 if hose_layout.get("engineered_segments"):
@@ -2360,8 +2877,12 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
                     sleeve_specs=sleeve_checks(
                         hose_layout.get("components", []), constraint_profile["core_spec"]),
                 )
+                candidate["clamp_segment_report"] = clamp_segment_report(
+                    candidate["segments"], clamps,
+                    hose_layout["components"] if hose_layout.get("enabled") else None)
                 if (candidate["corner_angle_valid"] and clearance_ok
                         and constraint_report["valid"] and geometry_report["valid"]
+                        and candidate["clamp_segment_report"]["valid"]
                         and candidate["protected_waypoint_geometry"]["valid"]):
                     engineered = candidate
                     used_radius = radius
@@ -2373,15 +2894,23 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         if engineered is not None:
             break
     if engineered is None:
-        raise RuntimeError(
-            f"{route_name}: no clearance-safe arc reconstruction exists with "
-            f"main_turn_count<={max_turn_count}, radius>={minimum_radius:.1f} mm, "
-            f"physical_bend_angle<={constraint_profile['bend_angle_maximum']:.1f} deg, "
-            f"corner_angle>={params['min_corner_angle_deg']:.1f} deg, "
-            f"bend_angle>={float(getattr(settings, 'BEND_ANGLE_MINIMUM_DEG', 5.0)):.1f} deg, "
-            "manufacturing spacing, and continuous endpoint-aligned geometry; "
-            f"hose_candidate_rejections={rejection_counts}"
-        )
+        can_search_material_bends = bool(constraint_profile.get("pipe_segments")) and len(guide) > 2
+        error_type = SleeveLayoutSearchError if sleeve_layout_rejected or can_search_material_bends else RouteEngineeringError
+        labels = {"aluminum_sleeve_axis_clearance": "铝套轴线至障碍物的距离不足",
+                  "aluminum_sleeve_back_length": "铝套后方直段长度不足",
+                  "hose_reference_coverage": "指定胶管位置无法完整容纳设计弯段",
+                  "hose_protected_waypoint": "胶管覆盖挂点保护直段",
+                  "clamp_segment": "卡扣正向金属直线不完整",
+                  "environment_or_pipe_clearance": "环境或管间净距不足",
+                  "geometry_continuity": "端部方向或曲线连续性不合格"}
+        details = "、".join(f"{labels.get(rule, rule)}（{count} 次）"
+                           for rule, count in rejection_counts.items())
+        message = (f"{route_name} 未找到同时满足净距、折弯工艺和端部相切要求的工程曲线。"
+                   f"金属弯曲半径下限 {minimum_radius:g} mm，完整弯角上限 "
+                   f"{constraint_profile['bend_angle_maximum']:g}°。")
+        if details:
+            message += f"候选未通过的检查：{details}。"
+        raise error_type(message, rejection_counts)
     control = used_control
     control_before_s_bend = used_control
     sampled = engineered["sampled_path"]
@@ -2484,7 +3013,7 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         "tube_mesh": tube,
         "guide_length": path_length(guide),
         "engineered_length": exact_length,
-        "arc_count": engineered["arc_count"],
+        "arc_count": sum(s["type"] == "arc" for s in engineered["segments"]),
         "turn_count": bend_counts(component_geometry)["total_bend_count"],
         "main_turn_count": bend_counts(component_geometry)["metal_bend_count"],
         "radius_reduced_count": engineered["radius_reduced_count"],
@@ -2499,6 +3028,8 @@ def engineer_route(source_route: dict, color: str, params: dict) -> dict:
         "corner_angle_valid": bool(engineered["corner_angle_valid"]),
         "corner_angle_violations": engineered["corner_angle_violations"],
         "protected_waypoint_geometry": engineered["protected_waypoint_geometry"],
+        "clamp_segments": clamps,
+        "clamp_segment_report": engineered["clamp_segment_report"],
         "constraint_report": constraint_report,
         "hose_layout": used_hose_layout,
         "component_meshes": component_geometry,
@@ -2629,6 +3160,7 @@ def make_engineering_params(pipe=None, collision_model=None) -> dict:
             "hanger_distance_range", getattr(settings, "HANGER_POINT_DISTANCE_RANGE", 100.0)
         )),
         "hard_waypoints": hard_waypoints,
+        "clamp_segments": clamp_records(value("clamp_segments", ())),
         "hard_waypoint_names": hard_waypoint_names,
         "hard_waypoint_tangent_directions": hard_waypoint_tangent_directions,
         "hard_waypoint_tangent_tolerance_deg": min(tangent_tolerances or [5.0]),
@@ -2644,7 +3176,191 @@ def make_engineering_params(pipe=None, collision_model=None) -> dict:
     }
 
 
-def engineer_pipe_route(source_route: dict, pipe, color: str, collision_model=None, *, replan=None) -> dict:
+def _sleeve_recovery_guides(source, params, collision_model, stage="all"):
+    """Recover clearance on either a straight span or two coplanar tangent arms."""
+    profile = params["constraint_profile"]
+    entries = profile.get("pipe_segments", [])
+    if not entries:
+        return
+    minimum = float(profile["sleeve_axis_clearance_minimum"])
+    path = np.asarray(source["path"], dtype=float)
+    fixed = [*params.get("hard_waypoints", []), *[w["point"] for w in params.get("ordered_waypoints", [])],
+             *(c[key] for c in params.get("clamp_segments", ()) for key in ("entry", "exit"))]
+    cancelled = params.get("cancelled", lambda: False)
+    tangents = source.get("search", {}).get("endpoint_tangency", {})
+    start_count = max(2, int(tangents.get("start", {}).get("curve_point_count", 0)))
+    goal_count = max(2, int(tangents.get("goal", {}).get("curve_point_count", 0)))
+
+    # Two prescribed tangent rays can intersect even when the lattice connected
+    # their short endpoint anchors with a diagonal and left no movable vertex.
+    # Recover the exact tangent intersection in 3D (reject skew/backward rays).
+    if stage != "extended" and len(path) >= 3:
+        start_axis = norm(np.asarray(params.get("start_dir", path[1])) - path[0])
+        goal_axis = norm(np.asarray(params.get("goal_dir", 2*path[-1]-path[-2])) - path[-1])
+        normal = np.cross(start_axis, goal_axis)
+        denom = float(np.dot(normal, normal))
+        if denom > 1e-10:
+            chord = path[-1] - path[0]
+            from_start = float(np.dot(np.cross(chord, goal_axis), normal)/denom)
+            to_goal = float(np.dot(np.cross(start_axis, chord), normal)/denom)
+            corner = path[0] + from_start*start_axis
+            if min(from_start, to_goal) > 0 and dist(corner, path[-1]-to_goal*goal_axis) < 1e-5:
+                tangent_arms = np.array([path[0], corner, path[-1]])
+                required = [w["point"] for w in params.get("ordered_waypoints", [])] or fixed
+                stations = [project_point_to_path(q, tangent_arms) for q in required]
+                # Keep each required point in its original order. An arm can
+                # pass an existing fixed point without displacing it.
+                on_arms = (all(error <= 1e-6 for _, error in stations)
+                           and all(right[0] > left[0]+1e-6 for left, right in zip(stations, stations[1:])))
+                vertices = [(0., path[0]), (from_start, corner), (from_start+to_goal, path[-1])]
+                vertices.extend((station, q) for (station, _), q in zip(stations, required))
+                direct = remove_close_points(np.asarray([q for _, q in sorted(vertices, key=lambda row: row[0])]), 1e-6)
+                if on_arms and (direct.shape != path.shape or not np.allclose(direct, path, rtol=0, atol=1e-6)):
+                    yield direct.tolist(), {"method": "intersect_endpoint_tangents", "adjusted_point": corner.tolist()}
+
+    if collision_model is None:
+        if stage != "short":
+            yield path.tolist(), {"method": "original_guide_hose_bend"}
+        return
+
+    def corridor_margin(a, b, hose, sleeve):
+        length = dist(a, b)
+        span = hose + 2*sleeve
+        if length < span:
+            return -float("inf")
+        # This coarse score only orders recovery guides. The selected line/arc
+        # construction is independently checked at the final material stations.
+        direction = (b-a)/length
+        step = 5.
+        stations = np.arange(0., length + step, step)
+        distances = np.asarray([_sleeve_axis_distance(a+t*direction, collision_model)[0] for t in stations])
+        width = int(math.ceil(sleeve/step)) + 1
+        offset = int(round((hose+sleeve)/step))
+        sleeves = np.lib.stride_tricks.sliding_window_view(distances, width).min(axis=1)
+        pairs = np.minimum(sleeves[:-offset], sleeves[offset:])
+        return float(max(pairs, default=0.)) - minimum
+
+    def arm_margin(a, vertex, b, hose, sleeve, min_radius):
+        incoming, outgoing = norm(vertex-a), norm(b-vertex)
+        angle = math.atan2(np.linalg.norm(np.cross(incoming, outgoing)), np.dot(incoming, outgoing))
+        if not 1e-4 < angle < math.pi-1e-4:
+            return -float("inf")
+        room = min(dist(vertex, a), dist(b, vertex)) - sleeve
+        upper_radius = min(hose/angle, room/math.tan(angle/2))
+        if upper_radius <= min_radius:
+            return -float("inf")
+        best = -float("inf")
+        stations = np.linspace(0., sleeve, max(2, math.ceil(sleeve/5.)+1))
+        # For each circular reference, put the surplus hose on either flank
+        # or split it. Both sleeve intervals lie on their own straight axes.
+        for radius in (upper_radius, (min_radius+upper_radius)/2):
+            setback = radius*math.tan(angle/2)
+            spare = max(0., hose-radius*angle)
+            for left in (0., spare/2, spare) if spare > 1e-6 else (0.,):
+                d1, d2 = setback+left, setback+spare-left
+                if d1+sleeve > dist(vertex, a)+1e-6 or d2+sleeve > dist(b, vertex)+1e-6:
+                    continue
+                axes = [vertex-(d1+s)*incoming for s in stations] + [vertex+(d2+s)*outgoing for s in stations]
+                score = min(_sleeve_axis_distance(point, collision_model)[0] for point in axes)
+                best = max(best, score-minimum)
+        return best
+
+    options = []
+    if stage != "short" and any(turn_angle_degrees(*path[i-1:i+2]) > .001 for i in range(1, len(path)-1)):
+        yield path.tolist(), {"method": "original_guide_hose_bend"}
+    for index in range(start_count, len(path)-goal_count):
+        if any(dist(path[index], point) < 1e-6 for point in fixed):
+            continue
+        a, vertex, b = path[index-1:index+2]
+        incoming, outgoing = norm(vertex-a), norm(b-vertex)
+        normal = norm(np.cross(incoming, outgoing))
+        # Probe directions intrinsic to the two arms, including rotation out
+        # of their current plane. Keep Cartesian moves as additional options
+        # for previously successful straight assemblies.
+        directions = [norm(incoming-outgoing), norm(incoming+outgoing), normal]
+        directions += [norm(normal+side*incoming) for side in (-1., 1.)]
+        directions += [norm(normal+side*outgoing) for side in (-1., 1.)]
+        for item in entries:
+            hose = float(item.get("hose_length_mm", item.get("min_length_mm", settings.DEFAULT_HOSE_LENGTH_MM)))
+            sleeve = float(item.get("sleeve_length_mm", settings.DEFAULT_ALUMINUM_SLEEVE_LENGTH_MM))
+            min_radius = float(item.get("minimum_bend_radius_mm", 0.))
+            offset = max(sleeve, minimum/2.)
+            deltas = [np.asarray(delta) for delta in itertools.product((-offset, 0., offset), repeat=3) if any(delta)]
+            if stage != "short":
+                deltas.extend(direction*step for direction in directions if np.linalg.norm(direction) > .9
+                              for step in (-min_radius, -offset, offset, min_radius) if step)
+            seen = set()
+            for delta in deltas:
+                if cancelled():
+                    raise RuntimeError("已取消全线重新规划")
+                moved = vertex + delta
+                key = tuple(np.round(moved, 7))
+                if key in seen:
+                    continue
+                seen.add(key)
+                straight = max(corridor_margin(a, moved, hose, sleeve), corridor_margin(moved, b, hose, sleeve))
+                curved = arm_margin(a, moved, b, hose, sleeve, min_radius) if stage != "short" else -float("inf")
+                if max(straight, curved) >= -1e-6:
+                    options.append((max(straight, curved), index, moved, straight < -1e-6))
+    yielded = set()
+    for _, index, moved, curved in sorted(options, key=lambda row: -row[0]):
+        key = (index, *moved)
+        if key in yielded:
+            continue
+        yielded.add(key)
+        variant = path.copy()
+        variant[index] = moved
+        yield variant.tolist(), {"method": "tangent_arms" if curved else "straight_span", "guide_point_index": index,
+                                 "original_point": path[index].tolist(), "adjusted_point": moved.tolist()}
+        if stage == "short" and len(yielded) == 4:
+            return
+
+
+def _clamp_companion_controls(pipe, reserved):
+    """Seed a reconstruction from a verified companion, matching shared clamp stations."""
+    constraints = getattr(pipe, "double_clamp_constraints", ())
+    if not constraints:
+        return
+    own = {g.name: np.asarray(g.point) for g in pipe.required_hangers}
+    for other, route in reserved:
+        matches = [c for c in constraints if c["other_pipe_id"] == other.pipe_id]
+        base = np.asarray(route.get("control_path", []), dtype=float)
+        if not matches or len(base) < 5:
+            continue
+        anchors = {g.name: np.asarray(g.point) for g in other.required_hangers}
+        pairs = []
+        for constraint in matches:
+            if constraint.get("clamp_id"):
+                pairs.extend((np.asarray(constraint["other_"+key]), np.asarray(constraint[key]))
+                             for key in ("entry", "exit"))
+            else:
+                pairs.append((anchors[constraint["other_guardian_name"]], own[constraint["guardian_name"]]))
+        for points in (base, base[::-1]):
+            marks = cumulative_lengths(points)
+            knots = [(0., np.asarray(pipe.start)-points[0])]
+            for ref, target in pairs:
+                i = int(np.argmin(np.linalg.norm(points-ref, axis=1)))
+                if dist(points[i], ref) > 1e-6 or i in (0, len(points)-1):
+                    break
+                knots.append((marks[i], target-ref))
+            else:
+                knots.append((marks[-1], np.asarray(pipe.goal)-points[-1]))
+                knots.sort(key=lambda k: k[0])
+                stations = [s for s, _ in knots]
+                if np.any(np.diff(stations) <= 1e-6):
+                    continue
+                offsets = np.asarray([v for _, v in knots])
+                controls = points + np.column_stack([np.interp(marks, stations, col) for col in offsets.T])
+                controls[0], controls[-1] = pipe.start, pipe.goal
+                controls[1] = controls[0] + norm(np.asarray(pipe.start_dir)-pipe.start)*dist(points[0], points[1])
+                controls[-2] = controls[-1] - norm(np.asarray(pipe.goal_dir)-pipe.goal)*dist(points[-1], points[-2])
+                if any(min(np.linalg.norm(controls-g.point, axis=1)) > 1e-6 for g in pipe.required_hangers):
+                    continue
+                yield controls.tolist(), {"method": "double_clamp_companion", "companion_pipe_id": other.pipe_id}
+
+
+def engineer_pipe_route(source_route: dict, pipe, color: str, collision_model=None, *, replan=None,
+                        recover_sleeves=False, recovery_stage="all", reserved_hose_routes=()) -> dict:
     """Engineer one route with a multi-pipe instance's endpoints and radius."""
     pipe_id = pipe.get("pipe_id") if isinstance(pipe, dict) else getattr(pipe, "pipe_id", "pipe")
     source = dict(source_route)
@@ -2653,7 +3369,63 @@ def engineer_pipe_route(source_route: dict, pipe, color: str, collision_model=No
     params = make_engineering_params(pipe, collision_model=collision_model)
     if replan is not None:
         params.update(replan)
-    result = engineer_route(source, color, params)
+    if recover_sleeves:
+        rejections = {}
+        def candidates():
+            if recovery_stage in ("short", "all"):
+                for path, change in _clamp_companion_controls(pipe, params.get("clamp_companions", ())):
+                    yield path, change, False
+                    yield path, change, True
+            if recovery_stage != "corridor":
+                for path, change in _sleeve_recovery_guides(source, params, collision_model, recovery_stage):
+                    bent_first = change["method"] != "straight_span"
+                    yield path, change, bent_first
+                    if recovery_stage != "short" and change["method"] not in ("original_guide_hose_bend", "intersect_endpoint_tangents"):
+                        yield path, change, not bent_first
+            if recovery_stage in ("all", "corridor") and collision_model is not None:
+                from hose_corridors import iter_hose_corridor_guides
+                minimum = params["constraint_profile"]["sleeve_axis_clearance_minimum"]
+                def axis_distance(point):
+                    return _sleeve_axis_distance(point, collision_model, stop_at_minimum=minimum)[0]
+                for path, change in iter_hose_corridor_guides(source, params, reserved_hose_routes, axis_distance):
+                    yield path, change, False
+
+        for path, adjustment, bend_search in candidates():
+            if params.get("cancelled", lambda: False)():
+                raise RuntimeError("已取消全线重新规划")
+            candidate = {**source, "path": path}
+            corridor = adjustment["method"] == "hose_corridor"
+            if corridor or adjustment["method"] in {"intersect_endpoint_tangents", "double_clamp_companion"}:
+                # This minimal exact representation already includes the two
+                # tangent arms; the lattice's point counts describe its old path.
+                candidate["search"] = {**source.get("search", {}), "endpoint_tangency": {
+                    "applied": True, "start": {"curve_point_count": 2}, "goal": {"curve_point_count": 2}}}
+                candidate_params = {**params, "simplify_tolerance": 0., "min_segment_length": 0.,
+                                    "preserve_corridor_controls": corridor}
+            else:
+                candidate_params = params
+            try:
+                result = engineer_route(candidate, color, {**candidate_params, "hose_bend_search": bend_search})
+            except RouteEngineeringError as exc:
+                for rule, count in exc.hose_candidate_rejections.items():
+                    rejections[rule] = rejections.get(rule, 0) + count
+                continue
+            if corridor and reserved_hose_routes:
+                from route_clearance import check_pipe_clearance
+                if not all(check_pipe_clearance(pipe, result, other, route)["valid"]
+                           for other, route in reserved_hose_routes):
+                    rejections["inter_pipe_clearance"] = rejections.get("inter_pipe_clearance", 0)+1
+                    continue
+            result["sleeve_recovery"] = adjustment
+            result["guide_path"] = source["path"]
+            original_guide = np.asarray(source["path"], dtype=float)
+            result["guide_length"] = path_length(original_guide)
+            result["z_total_variation_before"] = total_variation(original_guide[:, 2])
+            break
+        else:
+            raise RouteEngineeringError(f"{source['name']} 在两只直铝套及胶管的候选位置中未找到满足全部约束的组合。", rejections)
+    else:
+        result = engineer_route(source, color, params)
     result["pipe_id"] = str(pipe_id)
     return result
 

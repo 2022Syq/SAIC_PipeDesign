@@ -79,6 +79,115 @@ def test_legacy_open_does_not_reconstruct_or_modify_original(bench, tmp_path, mo
             operation({})
 
 
+@pytest.mark.parametrize("source", ["config", "route", "components"])
+def test_workbench_never_saves_or_exports_a_truncated_multi_hose_route(bench, tmp_path, source):
+    project = {"config": config_payload(bench.config), "model_dir": str(bench.model_dir),
+               "routes": copy.deepcopy(bench.routes)}
+    route = project["routes"][0]
+    if source == "components":
+        route["component_segments"] = [{"kind": "hose"}, {"kind": "hose"}]
+    else:
+        target = project["config"]["pipes"][0] if source == "config" else route
+        target["pipe_segments"] = [default_hose("metal_9"), default_hose("metal_9")]
+    path = tmp_path / "multi.json"
+    write_json(path, project)
+    original = path.read_bytes()
+    current_routes = bench.routes
+    with pytest.raises(ValueError, match="P1.*多段胶管"):
+        bench.do_open_project({"path": str(path)})
+    assert bench.routes is current_routes and original == path.read_bytes()
+    bench.config = RunConfig.from_dict(project["config"])
+    bench.routes = [route]
+    with pytest.raises(ValueError, match="P1.*多段胶管"):
+        bench.do_export({})
+    assert not (app_module.OUTPUT / "exports").exists()
+
+
+def test_curved_hose_reopens_with_two_separate_straight_sleeves_and_original_plane(bench, tmp_path, monkeypatch):
+    from test_pipe_ui import curved_hose_pipe, open_model
+    model = open_model()
+    pipe, route = curved_hose_pipe(model)
+    bench.config, bench.routes = RunConfig((pipe,)), [route]
+    bench.endpoint_draft = from_config(bench.config)
+    bench.save_project(tmp_path / "curved")
+    monkeypatch.setattr(bench, "_load_collision_models", lambda *args: {pipe.pipe_id: model})
+    bench.do_open_project({"path": bench.result_project})
+    reopened = bench.routes[0]
+    before = next(c for c in route["component_segments"] if c["kind"] == "hose")
+    after = next(c for c in reopened["component_segments"] if c["kind"] == "hose")
+    sleeves = [c for c in reopened["component_segments"] if c["kind"] == "sleeve"]
+    assert reopened["formal_valid"] and reopened["exportable"]
+    assert len(sleeves) == 2 and all([s["type"] for s in c["segments"]] == ["line"] for c in sleeves)
+    assert not after["spline_report"]["is_straight"] and after["spline_report"]["assembly_plane_error_mm"] < 1e-6
+    assert before["segments"][0]["control_points"] == after["segments"][0]["control_points"]
+    assert before["segments"][0]["reference_segments"] == after["segments"][0]["reference_segments"]
+
+
+@pytest.mark.parametrize("with_neighbour", [False, True])
+def test_edit_replan_retries_only_after_ordinary_guides_and_keeps_all_fixed_inputs(monkeypatch, with_neighbour):
+    import main2
+    import main3
+    from pipe_ui.editing import replan_route
+    from test_pipe_ui import straight_pipe, open_model
+    model = open_model()
+    pipe, route = straight_pipe(guardian=True, model=model)
+    other, other_route = straight_pipe("B", y=100., model=model)
+    routes = [route, other_route] if with_neighbour else [route]
+    config = RunConfig((pipe, other) if with_neighbour else (pipe,))
+    guide_calls, engineering_calls = [], []
+    def guide(profile, *args, **kwargs):
+        number = len(guide_calls) + 1
+        guide_calls.append(number)
+        assert kwargs["hard_waypoints"] == [pipe.required_hangers[0].point]
+        assert kwargs["route_waypoints"] == [[150., 0., 0.], [300., 0., 0.]]
+        return {"path": [[0, 0, 0], [number, 0, 0], [600, 0, 0]], "search": {"expanded_nodes": number}}
+    def engineer(source, planning_pipe, color, *, collision_model, recover_sleeves, replan, reserved_hose_routes=()):
+        assert planning_pipe.start == pipe.start and planning_pipe.goal_dir == pipe.goal_dir
+        assert planning_pipe.required_hangers == pipe.required_hangers
+        assert (collision_model is model) == (not with_neighbour)
+        if recover_sleeves and with_neighbour:
+            assert len(reserved_hose_routes) == 1
+            assert reserved_hose_routes[0][0] is other and reserved_hose_routes[0][1] is other_route
+        else:
+            assert not reserved_hose_routes
+        assert [r["source"] for r in replan["ordered_waypoints"]] == ["editor", "hanger"]
+        assert replan["replan_hose_ratio"] == pytest.approx(.75) and not replan["cancelled"]()
+        engineering_calls.append(recover_sleeves)
+        if not recover_sleeves:
+            raise main3.SleeveLayoutSearchError("铝套所在区间不是直线")
+        return copy.deepcopy(route)
+    monkeypatch.setattr(main2, "build_joint_route", guide)
+    monkeypatch.setattr(main3, "engineer_pipe_route", engineer)
+    draft = {"points": [{"id": "E", "station": 150., "point": [150., 0., 0.]}]}
+    candidate = replan_route(route, pipe, {}, model, routes, config, draft, lambda: False, lambda _: None)
+    assert len(guide_calls) == 7
+    assert engineering_calls == [False] * 7 + [True]
+    assert candidate["formal_valid"] and candidate["exportable"]
+    assert candidate["editor_waypoint_report"]["valid"]
+    assert candidate["protected_waypoint_geometry"]["valid"]
+
+
+@pytest.mark.parametrize("placement", [{"position_s_mm": 411.37}, {"position_ratio": .63}])
+def test_fixed_hose_request_survives_reopen_and_replan(bench, tmp_path, monkeypatch, placement):
+    from pipe_ui.editing import replan_route
+    from test_pipe_ui import straight_pipe
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    entry = {**pipe.pipe_segments[0], **placement}
+    pipe = replace(pipe, pipe_segments=(entry,))
+    bench.config, bench.routes = RunConfig((pipe,)), [route]
+    bench.endpoint_draft = from_config(bench.config)
+    bench.save_project(tmp_path / "fixed")
+    monkeypatch.setattr(bench, "_load_collision_models", lambda *args: {pipe.pipe_id: model})
+    bench.do_open_project({"path": bench.result_project})
+    point = {"id": "E", "station": 100., "point": [100., 0., 0.]}
+    candidate = replan_route(bench.routes[0], bench.config.pipes[0], {"ranges": {"z": [-500, 500]}},
+                             model, bench.routes, bench.config, {"points": [point]}, lambda: False, lambda _: None)
+    expected = placement.get("position_s_mm", .63*candidate["engineered_length"])
+    assert candidate["hose_layout"]["position_s_mm"] == pytest.approx(expected)
+    assert candidate["formal_valid"] and candidate["exportable"]
+
+
 def test_invalid_edit_rolls_back_after_pair_check(bench, monkeypatch):
     original = copy.deepcopy(bench.routes)
     monkeypatch.setattr(app_module, "edit_route", lambda route, *a: {**route, "segments": [line(0, 601)]})
@@ -87,7 +196,7 @@ def test_invalid_edit_rolls_back_after_pair_check(bench, monkeypatch):
     monkeypatch.setattr(app_module, "check_pairs", reject_pair)
     monkeypatch.setattr(bench, "save_project", lambda *a: pytest.fail("failed candidate cannot be saved"))
     with pytest.raises(ValueError, match="完整硬约束"):
-        bench.do_edit({"pipe_id": "P1", "edit": {"kind": "hose"}})
+        bench.do_edit({"pipe_id": "P1", "edit": {"kind": "batch", "points": []}})
     assert bench.routes == original
 
 
@@ -101,7 +210,7 @@ def test_edit_save_failure_restores_live_route_and_saved_pointer(bench, monkeypa
         raise OSError("disk full")
     monkeypatch.setattr(bench, "save_project", fail_save)
     with pytest.raises(OSError, match="disk full"):
-        bench.do_edit({"pipe_id": "P1", "edit": {"kind": "hose"}})
+        bench.do_edit({"pipe_id": "P1", "edit": {"kind": "batch", "points": []}})
     assert bench.routes == original
     assert bench.saved == "original-folder"
     assert bench.result_project == "original-project.json"
@@ -174,16 +283,179 @@ def test_legacy_cost_report_does_not_claim_v3_radius_validation(bench):
     assert material["radius_rule"] == "旧规则，未做 v3 复核"
 
 
-def test_replan_draft_acceptance_cache_invalidation_and_reopen(bench):
-    from test_pipe_ui import straight_pipe, open_model
+def replan_test_model():
     from main2 import DualSectionModel
     from shapely.geometry import box
-    model = DualSectionModel(
+    return DualSectionModel(
         [{"axis": "x", "value": float(x), "polys": [box(-500, -500, 500, 500)], "raw": {}}
          for x in range(-200, 801, 20)],
         [{"axis": "y", "value": float(y), "polys": [box(-200, -500, 800, 500)], "raw": {}}
          for y in range(-500, 501, 20)],
     )
+
+
+def test_strict_length_legacy_open_preserves_geometry_and_blocks_export(bench, tmp_path, monkeypatch):
+    import hose_spline
+    from test_pipe_ui import straight_pipe
+    from pipe_ui.engineering import hose_entry, refresh_route
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    entry = {**hose_entry(route, pipe), "hose_length_mm": 100.}
+    strict = hose_spline.hose_length_report
+    # Construct a historical project under its inclusive length rule.
+    with monkeypatch.context() as old:
+        old.setattr(hose_spline, "hose_length_report", lambda *a, **kw: {**strict(*a, **kw), "valid": True})
+        route = refresh_route({"pipe_id": pipe.pipe_id, "segments": [line()]}, pipe, entry, model)
+    bench.routes, bench.config = [route], RunConfig((pipe,))
+    bench.endpoint_draft = from_config(bench.config)
+    bench.save_project(tmp_path / "old100")
+    original = copy.deepcopy(route["segments"])
+    path = tmp_path / "old100" / "ui_project.json"
+    original_file = path.read_bytes()
+    monkeypatch.setattr(bench, "_load_collision_models", lambda *args: {pipe.pipe_id: model})
+    bench.do_open_project({"path": str(path)})
+    viewed = bench.routes[0]
+    assert viewed["segments"] == original and path.read_bytes() == original_file
+    assert viewed["legacy_hose_length_mm"] == pytest.approx(100.)
+    assert not viewed["exportable"] and not viewed["formal_valid"]
+    with pytest.raises(ValueError, match="不能生成 CATPart"):
+        bench.do_export({})
+
+
+def test_hose_targets_cannot_be_satisfied_by_metal_and_keep_endpoint_identity():
+    from pipe_ui.editing import waypoint_report
+    from test_pipe_ui import straight_pipe
+    pipe, route = straight_pipe(model=replan_test_model())
+    hose = next(c for c in route["component_segments"] if c["kind"] == "hose")
+    a, b = hose["segments"][0]["start"], hose["segments"][-1]["end"]
+    def check(target, role):
+        row = {"id": "H", "point": target, "source": "editor", "hose_role": role}
+        return waypoint_report({**route, "ordered_waypoints": [row]})
+    assert check(a, "start")["valid"] and check(b, "end")["valid"]
+    assert not check(b, "start")["valid"]
+    wrong_material = check([100., 0., 0.], "body")
+    assert wrong_material["points"][0]["distance_mm"] < .1
+    assert not wrong_material["valid"]
+
+
+def test_local_hose_xyz_replan_retains_two_distinct_hard_targets():
+    import numpy as np
+    import hose_spline
+    from pipe_ui.editing import replan_hose, hose_material_report
+    from test_pipe_ui import curved_hose_pipe
+    model = replan_test_model()
+    pipe, route = curved_hose_pipe(model)
+    pipe = replace(pipe, engineering_parameters={"hose_slack_preferred": False})
+    hose = next(c for c in route["component_segments"] if c["kind"] == "hose")
+    old = hose["segments"][0]
+    tangents = [hose_spline.derivatives(old, x)[0] for x in (0., 1.)]
+    tensions = [k*1.1 for k in old["catia_tensions"]]
+    moved = hose_spline.catia_quintic(old["start"], old["end"],
+        *(v/np.linalg.norm(v) for v in tangents), tensions)
+    points = [{"id": f"H{i}", "station": hose["start_s"]+hose_spline.arc_length(old, 0., u),
+               "point": hose_spline.evaluate(moved, u).tolist(), "hose_role": "body"}
+              for i, u in enumerate((.3, .65))]
+    assert not hose_material_report(route, points)["valid"]
+    original = copy.deepcopy(route)
+    candidate = replan_hose(route, pipe, {}, model, [route], RunConfig((pipe,)),
+        {"kind": "hose", "points": points}, lambda: False, lambda _: None)
+    assert [p["id"] for p in candidate["editor_waypoints"]] == ["H0", "H1"]
+    assert hose_material_report(candidate, points)["valid"] and candidate["exportable"]
+    assert route == original
+
+
+@pytest.mark.parametrize("preference", [None, False, True])
+def test_dragged_sleeves_lengthen_the_hose_without_turning_metal_back(preference):
+    import numpy as np
+    from pipe_ui.editing import hose_material_report, measured_hose, replan_hose
+    from pipe_ui.geometry import RouteCurve
+    from test_pipe_ui import straight_pipe
+
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    if preference is not None:
+        pipe = replace(pipe, engineering_parameters={"hose_slack_preferred": preference})
+    original = copy.deepcopy(route)
+    old = next(c for c in route["component_segments"] if c["kind"] == "hose")
+    start, end = [245., 75., 12.], [444., 90., 0.]
+    # A user can drag the end first. Saved stations still define material order.
+    points = [{"id": role, "station": old[role + "_s"], "point": xyz, "hose_role": role}
+              for role, xyz in (("end", end), ("start", start))]
+    candidate = replan_hose(route, pipe, {}, model, [route], RunConfig((pipe,)),
+        {"kind": "hose", "points": points}, lambda: False, lambda _: None)
+    report = candidate["optimization_report"]
+    assert report["slack_preferred"] is bool(preference)
+    assert hose_material_report(candidate, candidate["editor_waypoints"])["max_error_mm"] <= .1
+    assert [p["id"] for p in candidate["editor_waypoints"]] == ["start", "end"]
+    measured = measured_hose(candidate)
+    assert measured["chord_mm"] == pytest.approx(np.linalg.norm(np.subtract(end, start)))
+    assert measured["length_mm"] > old["length_mm"]
+    if preference:
+        assert measured["slack_mm"] >= 35.
+    else:
+        assert measured["slack_mm"] == pytest.approx(0., abs=1e-7)
+    for c in candidate["component_segments"]:
+        if c["kind"] == "aluminum":
+            metal = RouteCurve(c["segments"])
+            chord = metal.pieces[-1].end - metal.pieces[0].start
+            assert all(piece.at(s)[1] @ chord >= 0 for piece in metal.pieces for s in (0., piece.length))
+    assert candidate["formal_valid"] and candidate["exportable"]
+    assert route == original
+
+
+def test_full_route_fallback_keeps_the_hose_interface_target():
+    from pipe_ui.editing import replan_route, hose_material_report
+    from test_pipe_ui import straight_pipe
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    pipe = replace(pipe, engineering_parameters={"hose_slack_preferred": False})
+    hose = next(c for c in route["component_segments"] if c["kind"] == "hose")
+    p = {"id": "start", "hose_role": "start", "station": hose["start_s"],
+         "point": [hose["start_s"]-8., 0., 0.]}
+    candidate = replan_route(route, pipe, {"ranges": {"z": [-500, 500]}}, model,
+        [route], RunConfig((pipe,)), {"kind": "hose", "points": [p]}, lambda: False, lambda _: None)
+    assert candidate["optimization_report"]["method"] == "ordered_whole_route_replan"
+    assert candidate["formal_valid"] and hose_material_report(candidate, [p])["valid"]
+
+
+@pytest.mark.parametrize("handle,target", [("center", 438.), ("start", 383.), ("end", 493.)])
+def test_hose_apply_previews_then_accepts_local_candidate(bench, tmp_path, monkeypatch, handle, target):
+    from test_pipe_ui import straight_pipe
+    from pipe_ui.editing import measured_hose
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    pipe = replace(pipe, engineering_parameters={"hose_slack_preferred": False})
+    bench.config, bench.routes = RunConfig((pipe,)), [route]
+    bench.endpoint_draft = from_config(bench.config)
+    bench.models_by_pipe = {pipe.pipe_id: model}
+    sign_space(bench)
+    before = copy.deepcopy(route)
+    draft = {"kind": "hose", "handle": handle, "center": 438., "length": 110.}
+    bench.do_edit({"pipe_id": pipe.pipe_id, "edit": draft})
+    candidate = bench.optimization_candidate
+    assert bench.routes[0] == before and candidate["optimization_report"]["method"] == "local_hose_replan"
+    assert measured_hose(candidate)["length_mm"] > 100.
+    from pipe_ui.geometry import RouteCurve
+    new_hose = next(c for c in candidate["component_segments"] if c["kind"] == "hose")
+    new_curve = RouteCurve(new_hose["segments"])
+    fraction = {"start": 0., "center": .5, "end": 1.}[handle]
+    assert new_curve.at(fraction*new_curve.length)[0].tolist() == pytest.approx([target, 0., 0.], abs=.1)
+    with pytest.raises(ValueError, match="草稿已改变"):
+        bench.do_accept_optimization({"edit": {**draft, "center": 430.}})
+    assert bench.routes[0] == before
+    bench.do_accept_optimization({"edit": draft})
+    assert bench.optimization_candidate is None
+    assert bench.routes[0]["formal_valid"] and bench.routes[0]["exportable"]
+    assert "optimization_hose_targets" not in bench.routes[0]
+    accepted = copy.deepcopy(bench.routes[0]["segments"])
+    monkeypatch.setattr(bench, "_load_collision_models", lambda *args: {pipe.pipe_id: model})
+    bench.do_open_project({"path": bench.result_project})
+    assert bench.routes[0]["segments"] == accepted
+
+
+def test_replan_draft_acceptance_cache_invalidation_and_reopen(bench):
+    from test_pipe_ui import straight_pipe
+    model = replan_test_model()
     pipe, route = straight_pipe(model=model)
     bench.config = RunConfig((pipe,))
     bench.routes = [route]
