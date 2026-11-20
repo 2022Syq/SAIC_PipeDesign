@@ -56,11 +56,10 @@ function renderActivity(){
   $("taskBar").value=percent;$("taskProgress").dataset.outcome=outcome;
 }
 let serverSpecs={}, serverParameters={}, currentJob=null;
-let layoutStage=null;
 const warningDisclosure=new Map();
 function hasUnsavedInput(){return !!pending||endpointDirty||specsChanged()||partDrafts.size>0;}
 function guardUnload(event){if(hasUnsavedInput()){event.preventDefault();event.returnValue="";}}
-function resetPanelScroll(){for(const id of ["sidebarContext","inspector"])$(id).scrollTop=0;}
+function resetPanelScroll(){$("sidebar").scrollTop=0;}
 function adoptState(next,replaceDraft=false){endpointAdopt(next,replaceDraft);state=next;endpointDisplayPipes();serverSpecs=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,p.spec]));serverParameters=Object.fromEntries(state.pipes.map(p=>[p.pipe_id,JSON.stringify(p.engineering_parameters||{})]));state.pipes.forEach(p=>p.edits={...(p.engineering_parameters||{})});}
 function specsChanged(){return state.pipes.some(p=>serverSpecs[p.pipe_id]!==p.spec||serverParameters[p.pipe_id]!==JSON.stringify(p.edits||{}));}
 function updateProgress(jobInfo=currentJob){
@@ -175,7 +174,6 @@ function completeVisibleAction(action,result){
 function renderControls(){
   const editing=state.stage==="edit",planning=busy&&activeAction==="plan",legacy=!!state.legacy_readonly;
   $("sidebar").classList.toggle("editing-workspace",editing);
-  if(layoutStage!==state.stage){$("projectDetails").open=!editing;$("partRuleEditor").open=!editing;layoutStage=state.stage;}
   window.removeEventListener("beforeunload",guardUnload);
   if(hasUnsavedInput())window.addEventListener("beforeunload",guardUnload);
   $("routeMode").setAttribute("aria-pressed",String(mode==="route"));
@@ -310,7 +308,7 @@ function renderPartControls(){
   $("discardPartRule").disabled=locked||!draft;
   $("partState").textContent=!part?"未选择":draft?"未保存":editing?"结果约束":state.environment_dirty?"待规划":"已保存";
   $("partState").classList.toggle("changed",!!draft||!!state.environment_dirty);
-  $("partRuleNotice").textContent=editing?"当前显示这次规划使用的约束。返回“模型与规格”后可修改。":!part?"":partMode(part)==="readonly"?"此零件使用既有的地面或其他特殊规则，当前只读。":draft?"修改尚未保存；切换零件会保留草稿。":mode==="ignore"?"此零件只用于显示，不参与管路避让。":"保存后需要重新生成规划，才能应用新约束。";
+  $("partRuleNotice").textContent=editing?"当前显示这次规划使用的约束。返回“模型与规格”后可修改。":!part?"":partMode(part)==="readonly"?"此零件使用既有的地面或其他特殊规则，当前只读。":draft?"修改尚未保存；切换零件会保留草稿。":mode==="ignore"?"此零件只用于显示，不参与管路避让。":"";
   $("partDraftSummary").hidden=!partDrafts.size;
   $("partDraftSummary").textContent=`有 ${partDrafts.size} 个零件的约束未保存，请逐个保存或撤销后再规划。`;
 }
@@ -368,6 +366,9 @@ function renderList(){
 }
 function inspect(index){
   if(index<0||index>=state.pipes.length)return;
+  if(directionTarget&&directionTarget.pipe_id!==state.pipes[index].pipe_id){
+    closeDirectionEditor();renderCandidates();renderControls();
+  }
   inspected=index;
   document.querySelectorAll(".pipe-card").forEach((card,i)=>{
     card.classList.toggle("active",i===index);
@@ -380,7 +381,7 @@ function inspect(index){
 function renderParameters(){
   const pipe=state.pipes[inspected];
   $("parameters").replaceChildren();$("keyParameters").replaceChildren();$("warnings").replaceChildren();
-  if(!pipe){$("parameterTitle").textContent="管路参数";$("parameterHint").textContent="添加或选择管路后设置规格与工程参数。";return;}
+  if(!pipe){$("parameterTitle").textContent="管路参数";$("parameterHint").textContent="";return;}
   if(!warningDisclosure.has(pipe.pipe_id))warningDisclosure.set(pipe.pipe_id,new Map());
   const disclosure=warningDisclosure.get(pipe.pipe_id);
   const route=state.routes.find(r=>r.pipe_id===pipe.pipe_id);
@@ -465,6 +466,41 @@ function fitView(){
 }
 function resize(){const rect=$("viewer").getBoundingClientRect();width=rect.width;height=rect.height;const dpr=Math.min(devicePixelRatio||1,2);canvas.width=Math.round(width*dpr);canvas.height=Math.round(height*dpr);ctx.setTransform(dpr,0,0,dpr,0,0);schedule();}
 new ResizeObserver(resize).observe($("viewer"));
+function bindSidebarDivider(){
+  const divider=$("sidebarDivider"),sidebar=$("sidebar"),layout=divider.parentElement;
+  let pointer=null,offset=0;
+  function limits(){
+    const width=layout.clientWidth;
+    return {min:Math.min(230,width*.46),max:width*.68};
+  }
+  function sync(){
+    const {min,max}=limits(),width=Math.round(sidebar.getBoundingClientRect().width);
+    divider.setAttribute("aria-valuemin",Math.round(min));
+    divider.setAttribute("aria-valuemax",Math.round(max));
+    divider.setAttribute("aria-valuenow",width);
+    divider.setAttribute("aria-valuetext",width+" 像素");
+  }
+  function setWidth(width){
+    const {min,max}=limits();
+    layout.style.setProperty("--sidebar-width",Math.min(max,Math.max(min,width))+"px");
+  }
+  divider.addEventListener("pointerdown",event=>{
+    if(event.button!==0||pointer!==null)return;
+    pointer=event.pointerId;offset=event.clientX-sidebar.getBoundingClientRect().width;
+    divider.setPointerCapture(pointer);divider.focus();event.preventDefault();
+  });
+  divider.addEventListener("pointermove",event=>{
+    if(event.pointerId===pointer)setWidth(event.clientX-offset);
+  });
+  divider.addEventListener("lostpointercapture",()=>{pointer=null;});
+  divider.addEventListener("keydown",event=>{
+    const {min,max}=limits(),width=sidebar.getBoundingClientRect().width;
+    const choices={ArrowLeft:width-16,ArrowRight:width+16,Home:min,End:max};
+    if(Object.hasOwn(choices,event.key)){event.preventDefault();setWidth(choices[event.key]);}
+  });
+  new ResizeObserver(sync).observe(sidebar);
+}
+bindSidebarDivider();
 function pointMark(point,color,size,label){const p=project(point);ctx.beginPath();ctx.arc(p[0],p[1],size,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();ctx.strokeStyle="#ffffff";ctx.lineWidth=1.5;ctx.stroke();if(label){ctx.font="10px Microsoft YaHei";ctx.fillStyle=color;ctx.fillText(label,p[0]+8,p[1]-7);}}
 function draw(){
   ctx.clearRect(0,0,width,height);
@@ -548,7 +584,7 @@ canvas.addEventListener("pointerdown",event=>{
 });
 canvas.addEventListener("pointermove",event=>{
   if(busy)return;const[x,y]=position(event);
-  if(!gesture){const hit=pick(x,y);if(hit){const i=state.pipes.findIndex(p=>p.pipe_id===state.routes[hit.index].pipe_id);if(inspected!==i)inspect(i);}
+  if(!gesture){const hit=pick(x,y);if(hit&&!directionTarget){const i=state.pipes.findIndex(p=>p.pipe_id===state.routes[hit.index].pipe_id);if(inspected!==i)inspect(i);}
     if(state.stage==="configure"&&!endpointDraft)state.pipes.forEach((pipe,i)=>{if([pipe.start,pipe.goal].filter(Boolean).some(point=>{const p=project(point);return Math.hypot(x-p[0],y-p[1])<8;}))inspect(i);});
     canvas.style.cursor=state.stage==="edit"&&!state.legacy_readonly&&(mode==="hose"?pickHoseHandle(x,y):pickAxis(x,y))?"grab":hit||pickEndpointCandidate(x,y)?"pointer":"default";return;}
   if(event.pointerId!==gesture.pointer)return;
@@ -575,7 +611,7 @@ canvas.addEventListener("pointermove",event=>{
 canvas.addEventListener("pointerup",event=>{
   if(!gesture||gesture.pointer!==event.pointerId)return;
   const [x,y]=position(event),last=gesture;gesture=null;canvas.releasePointerCapture(event.pointerId);
-  if(!last.moved&&last.candidate&&state.stage==="configure"){endpointSelect(last.candidate.id,{scroll:true});return;}
+  if(!last.moved&&last.candidate&&state.stage==="configure"){endpointSelect(last.candidate.id,{scroll:true,source:"model"});return;}
   if(last.kind==="edit"&&last.moved&&norm(last.delta)>.05){commitDrag(last.delta);}
   else if(last.kind==="hose"&&last.moved&&last.hose){editUndo.push(pending?structuredClone(pending):null);pending={...pending,...last.hose};}
   else if(!last.moved&&state.stage==="edit"&&!state.legacy_readonly){
@@ -588,7 +624,7 @@ canvas.addEventListener("pointerup",event=>{
 });
 function cancelGesture(){gesture=null;picked=null;preview=null;previewComponents=null;clearEditStorage();editUndo=[];pending=null;$("pickInfo").hidden=true;renderControls();renderParameters();schedule();}
 canvas.addEventListener("pointercancel",()=>{gesture=null;updateBatchPreview();schedule();});
-document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!busy)cancelGesture();});
+document.addEventListener("keydown",event=>{if(event.key==="Escape"&&!busy){if(cancelDirectionEditor()){event.preventDefault();return;}cancelGesture();}});
 canvas.addEventListener("wheel",event=>{event.preventDefault();const[x,y]=position(event),factor=Math.exp(-event.deltaY*.001);pan=[x-width/2-(x-width/2-pan[0])*factor,y-height/2-(y-height/2-pan[1])*factor];scale=Math.max(.005,Math.min(50,scale*factor));schedule();},{passive:false});
 $("discardEdit").onclick=()=>{cancelGesture();setStatus("已取消本次预览");};
 $("applyEdit").onclick=()=>pending?.kind==="hose"?job("optimize",{scope:"hose_local",pipe_id:state.routes[selected].pipe_id,edit:pending},"正在搜索胶管局部候选…"):job("edit",{pipe_id:state.routes[selected].pipe_id,edit:pending},"正在应用微调并检查约束…");

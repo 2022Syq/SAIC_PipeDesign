@@ -15,11 +15,13 @@ import heapq
 import itertools
 import math
 import time
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from shapely.geometry import box
 
 import settings
 from clamp_geometry import clamp_records
@@ -1177,7 +1179,42 @@ class DualSectionModel:
 
     @staticmethod
     def _nearest_index(values: np.ndarray, value: float) -> int:
-        return int(np.argmin(np.abs(values - float(value))))
+        value = float(value)
+        upper = bisect_left(values, value)
+        if upper == 0:
+            return 0
+        if upper < len(values) and values[upper] - value < value - values[upper - 1]:
+            return upper
+        return bisect_left(values, values[upper - 1], 0, upper)
+
+    def lattice_box_is_clear(self, low, high) -> bool:
+        """Prove a box lies in free space for every nearest section slice."""
+        if self.reserved_routes or self.allow_hard:
+            return False
+
+        # segment_check includes intersections up to 1e-9 in segment parameter
+        # past an endpoint. Enclose that extension for every edge in the box.
+        padding = 1e-9 * max(1.0, *(b - a for a, b in zip(low, high)))
+        padding += 4 * math.ulp(max(1.0, *(abs(v) for v in (*low, *high))))
+        for axis, values, sections in (
+            (0, self.x_values, self.x_sections),
+            (1, self.y_values, self.y_sections),
+        ):
+            first = self._nearest_index(values, low[axis] - padding)
+            last = self._nearest_index(values, high[axis] + padding)
+            cross_axis = 1 - axis
+            face = box(
+                low[cross_axis] - padding,
+                low[2] - padding,
+                high[cross_axis] + padding,
+                high[2] + padding,
+            )
+            for section in sections[first:last + 1]:
+                if soft_boundary_lines(section):
+                    return False
+                if not any(polygon.covers(face) for polygon in section["polys"]):
+                    return False
+        return True
 
     @staticmethod
     def _planar_point(axis: str, point) -> list[float]:
@@ -1266,16 +1303,14 @@ class DualSectionModel:
             return cached
         points = sample_segment(a, b, sample_step)
 
-        xlo, xhi = sorted([float(a[0]), float(b[0])])
-        ylo, yhi = sorted([float(a[1]), float(b[1])])
-        for value in self.x_values:
-            if xlo - 1e-9 <= value <= xhi + 1e-9:
-                p = self._point_at_axis(a, b, 0, float(value))
-                if p is not None:
-                    points.append(p)
-        for value in self.y_values:
-            if ylo - 1e-9 <= value <= yhi + 1e-9:
-                p = self._point_at_axis(a, b, 1, float(value))
+        for axis, values in enumerate((self.x_values, self.y_values)):
+            lo, hi = sorted((float(a[axis]), float(b[axis])))
+            if hi - lo < 1e-9:
+                continue
+            first = bisect_left(values, lo - 1e-9)
+            last = bisect_right(values, hi + 1e-9)
+            for value in values[first:last]:
+                p = self._point_at_axis(a, b, axis, float(value))
                 if p is not None:
                     points.append(p)
 
@@ -1907,12 +1942,48 @@ def joint_astar_path(
     point_cache = {}
     edge_cache = {}
     coordinate_cache = {}
+    can_prove_clear_boxes = (
+        type(model) is DualSectionModel
+        and not model.reserved_routes
+        and not model.allow_hard
+    )
+    clear_tiles = {}
+    clear_neighborhoods = {}
+    preference_cache = {}
+    step_metrics = {}
+    turn_angles = {}
 
     def node_point(node):
         point = coordinate_cache.get(node)
         if point is None:
             point = coordinate_cache[node] = np.array([axis[i] for axis, i in zip(axes, node)])
         return point
+
+    def neighborhood_is_clear(node):
+        # A four-node tile plus its one-node border contains every adjacent
+        # edge from its nodes. At an obstacle, try the smaller one-node box.
+        tile = tuple(index // 4 for index in node)
+        if tile not in clear_tiles:
+            low = tuple(
+                axis[max(0, index * 4 - 1)]
+                for axis, index in zip(axes, tile)
+            )
+            high = tuple(
+                axis[min(len(axis) - 1, index * 4 + 4)]
+                for axis, index in zip(axes, tile)
+            )
+            clear_tiles[tile] = model.lattice_box_is_clear(low, high)
+        if clear_tiles[tile]:
+            return True
+
+        if node not in clear_neighborhoods:
+            low = tuple(axis[max(0, index - 1)] for axis, index in zip(axes, node))
+            high = tuple(
+                axis[min(len(axis) - 1, index + 1)]
+                for axis, index in zip(axes, node)
+            )
+            clear_neighborhoods[node] = model.lattice_box_is_clear(low, high)
+        return clear_neighborhoods[node]
 
     waypoint_nodes = [
         tuple(int(np.searchsorted(axis, point[axis_index])) for axis_index, axis in enumerate(axes))
@@ -1978,9 +2049,15 @@ def joint_astar_path(
 
         cp = node_point(current)
         previous_state = came_from.get(state)
-        incoming = cp - node_point(previous_state[0]) if previous_state else None
+        incoming = tuple(cp - node_point(previous_state[0])) if previous_state else None
         incoming_length = math.hypot(*incoming) if incoming is not None else 0.
+        angles = turn_angles.setdefault(incoming, {})
         offsets = neighbor_offsets
+        free_neighbors = (
+            can_prove_clear_boxes
+            and next_waypoint not in forced_exits
+            and neighborhood_is_clear(current)
+        )
         if next_waypoint in forced_exits:
             # Entry and exit may be oblique to every lattice axis. Traverse
             # their already collision-checked chord as a single directed edge.
@@ -1991,44 +2068,64 @@ def joint_astar_path(
             if not (0 <= neighbor[0] < len(axes[0]) and 0 <= neighbor[1] < len(axes[1]) and 0 <= neighbor[2] < len(axes[2])):
                 continue
 
-            if neighbor not in point_cache:
-                point_cache[neighbor] = model.point_status(node_point(neighbor))
-            hard, soft, _names = point_cache[neighbor]
-            if hard or (soft and not profile.allow_soft):
-                continue
-
-            edge_key = tuple(sorted((current, neighbor)))
-            if edge_key not in edge_cache:
-                npnt = node_point(neighbor)
-                edge_cache[edge_key] = model.segment_check(cp, npnt, sample_step=max(SEGMENT_SAMPLE_STEP, 10.0))
-            chk = edge_cache[edge_key]
-            if chk["hard_bad"] or chk.get("inter_pipe_bad", 0) or (chk["soft_bad"] and not profile.allow_soft):
-                continue
-
             npnt = node_point(neighbor)
-            outgoing = npnt - cp
-            step = math.hypot(*outgoing)
+            soft_bad = 0
+            if not free_neighbors:
+                if neighbor not in point_cache:
+                    point_cache[neighbor] = model.point_status(npnt)
+                hard, soft, _names = point_cache[neighbor]
+                if hard or (soft and not profile.allow_soft):
+                    continue
+
+                edge_key = (current, neighbor) if current < neighbor else (neighbor, current)
+                if edge_key not in edge_cache:
+                    edge_cache[edge_key] = model.segment_check(
+                        cp, npnt, sample_step=max(SEGMENT_SAMPLE_STEP, 10.0)
+                    )
+                chk = edge_cache[edge_key]
+                soft_bad = chk["soft_bad"]
+                if chk["hard_bad"] or chk.get("inter_pipe_bad", 0) or (
+                    soft_bad and not profile.allow_soft
+                ):
+                    continue
+
+            outgoing = (float(npnt[0] - cp[0]), float(npnt[1] - cp[1]), float(npnt[2] - cp[2]))
+            metrics = step_metrics.get(outgoing)
+            if metrics is None:
+                step = math.hypot(*outgoing)
+                diagonal = profile.joint_diagonal_xy_w * math.hypot(*outgoing[:2]) / 20.0
+                upward = 0.025 * Z_UP_PENALTY * max(0.0, outgoing[2])
+                metrics = (step, diagonal, upward)
+                step_metrics[outgoing] = metrics
+            step, diagonal_xy_cost, upward_cost = metrics
+            if dx == 0 or dy == 0 or profile.joint_diagonal_xy_w <= 0.0:
+                diagonal_xy_cost = 0.0
             turn_cost = 0.0
             if incoming_length > 1e-9 and step > 1e-9 and profile.joint_turn_w > 0.0:
-                c = max(-1.0, min(1.0, float(np.dot(incoming, outgoing) / (incoming_length * step))))
-                turn_cost = profile.joint_turn_w * math.degrees(math.acos(c)) / 90.0
-            diagonal_xy_cost = 0.0
-            if dx != 0 and dy != 0 and profile.joint_diagonal_xy_w > 0.0:
-                diagonal_xy_cost = profile.joint_diagonal_xy_w * math.hypot(
-                    float(npnt[0] - cp[0]),
-                    float(npnt[1] - cp[1]),
-                ) / 20.0
-            progress = max(0.0, min(1.0, math.hypot(float(npnt[0] - start_anchor[0]), float(npnt[1] - start_anchor[1])) / horizontal))
-            desired_z = (1.0 - progress) * float(start_anchor[2]) + progress * float(goal_anchor[2])
-            desired_z += profile.z_bias * math.sin(math.pi * progress)
-            desired_y = (1.0 - progress) * float(start_anchor[1]) + progress * float(goal_anchor[1])
-            desired_y += profile.y_bias * math.sin(math.pi * progress)
-
-            preference = 0.012 * profile.goal_pull_w * abs(float(npnt[2]) - desired_z)
-            preference += 0.004 * profile.goal_pull_w * abs(float(npnt[1]) - desired_y)
-            upward = max(0.0, float(npnt[2] - cp[2]))
-            upward_cost = 0.025 * Z_UP_PENALTY * upward
-            soft_cost = (0.02 * profile.soft_w * chk["soft_bad"]) if profile.allow_soft else 0.0
+                if outgoing not in angles:
+                    c = max(-1.0, min(
+                        1.0,
+                        float(np.dot(incoming, outgoing) / (incoming_length * step)),
+                    ))
+                    angles[outgoing] = profile.joint_turn_w * math.degrees(math.acos(c)) / 90.0
+                turn_cost = angles[outgoing]
+            if neighbor not in preference_cache:
+                progress = max(0.0, min(
+                    1.0,
+                    math.hypot(
+                        float(npnt[0] - start_anchor[0]),
+                        float(npnt[1] - start_anchor[1]),
+                    ) / horizontal,
+                ))
+                desired_z = (1.0 - progress) * float(start_anchor[2]) + progress * float(goal_anchor[2])
+                desired_z += profile.z_bias * math.sin(math.pi * progress)
+                desired_y = (1.0 - progress) * float(start_anchor[1]) + progress * float(goal_anchor[1])
+                desired_y += profile.y_bias * math.sin(math.pi * progress)
+                preference = 0.012 * profile.goal_pull_w * abs(float(npnt[2]) - desired_z)
+                preference += 0.004 * profile.goal_pull_w * abs(float(npnt[1]) - desired_y)
+                preference_cache[neighbor] = preference
+            preference = preference_cache[neighbor]
+            soft_cost = 0.02 * profile.soft_w * soft_bad if profile.allow_soft else 0.0
             tentative = (
                 current_g
                 + profile.joint_length_w * step
@@ -2672,14 +2769,18 @@ def plan_pipe_routes(
 
     routes = []
     profile_failures = []
+    profile_timings = []
     clamps = clamp_records(value("clamp_segments", ()))
     clamp_normals = {item['guardian_name']: item['connector']
                      for item in value('double_clamp_constraints', ()) if item.get('guardian_name')}
     for index, profile in enumerate(make_profiles()):
         if cancelled is not None and cancelled():
-            raise RuntimeError("route search cancelled")
+            error = RuntimeError("route search cancelled")
+            error.profile_timings = profile_timings
+            raise error
         if progress is not None:
             progress(f"整线搜索：{profile.name}")
+        started = time.perf_counter()
         try:
             route = build_joint_route(
                 profile, space, model, start, goal, start_dir, goal_dir,
@@ -2692,14 +2793,29 @@ def plan_pipe_routes(
                 **({"clamp_segments": clamps, "search_options": {"prefer_direct": index == 0}} if clamps else {}),
             )
         except RuntimeError as exc:
+            profile_timings.append({
+                "name": profile.name, "status": "failed", "seconds": time.perf_counter() - started,
+            })
             if cancelled is not None and cancelled():
-                raise RuntimeError("route search cancelled") from exc
+                error = RuntimeError("route search cancelled")
+                error.profile_timings = profile_timings
+                raise error from exc
             profile_failures.append({
                 "name": profile.name,
                 "type": type(exc).__name__,
                 "reason": str(exc),
             })
             continue
+        except Exception as exc:
+            profile_timings.append({
+                "name": profile.name, "status": "failed", "seconds": time.perf_counter() - started,
+            })
+            exc.profile_timings = profile_timings
+            raise
+        profile_timings.append({
+            "name": profile.name, "status": "completed", "seconds": time.perf_counter() - started,
+            "expanded_nodes": route.get("search", {}).get("expanded_nodes"),
+        })
         route["requested_extra_clearance"] = float(extra_clearance)
         route["pipe_id"] = pipe_id
         route["pipe_spec"] = pipe_spec
@@ -2714,10 +2830,12 @@ def plan_pipe_routes(
             f"{item['name']}: {item['reason']}" for item in profile_failures
         )
         requirement = "required guardians" if hard_waypoints else "the planning constraints"
-        raise RuntimeError(
+        error = RuntimeError(
             f"{pipe_id or 'pipe'}: no route profile satisfies {requirement}"
             + (f" ({detail})" if detail else "")
         )
+        error.profile_timings = profile_timings
+        raise error
 
     default_route = routes[0]
     return {
@@ -2730,6 +2848,7 @@ def plan_pipe_routes(
         "hard_waypoint_names": hard_waypoint_names,
         "clamp_segments": clamps,
         "profile_failures": profile_failures,
+        "profile_timings": profile_timings,
         "space_json": str(space.get("source_json", "")),
         "path": default_route["path"],
         "logs": default_route["logs"],

@@ -1,7 +1,9 @@
 "use strict";
 // Local drafts remain editable while unrelated model jobs refresh server state.
 let endpointDraft=null, endpointDirty=false, endpointSlot=null, selectedCandidateId=null;
-let referencePreview=null, directionTarget=null, directionReversed=false;
+let referencePreview=null, directionTarget=null, directionReversed=false, directionPickedPointId=null;
+let directionPointOrder="endpoint_to_helper";
+function pickingDirectionPoint(){return directionTarget!==null&&$("directionMode").value==="two_points";}
 const cloneEndpoint=value=>JSON.parse(JSON.stringify(value));
 function endpointCandidate(id){return endpointDraft?.candidates.find(item=>item.id===id);}
 function endpointPipe(id){return endpointDraft?.pipes.find(pipe=>pipe.pipe_id===id);}
@@ -10,14 +12,14 @@ function endpointDirectionStale(direction){
   if(direction?.mode==="two_points")return [direction.endpoint_id,direction.point_id].some(id=>!endpointCandidate(id)||endpointCandidate(id).stale);
   return false;
 }
-function twoPointDirection(pipe,end,pointId,reversed=false){
+function twoPointDirection(pipe,end,pointId,reversed=false,pointOrder="endpoint_to_helper"){
   const endpoint_id=pipe?.[end+"_id"],endpoint=endpointCandidate(endpoint_id),helper=endpointCandidate(pointId);
   if(!endpoint||endpoint.kind!=="point"||endpoint.stale)throw Error("请先选择有效的端点，再设置两点方向");
   if(!helper||helper.kind!=="point"||helper.stale)throw Error("请选择有效的方向辅助点");
   const vector=helper.point.map((v,i)=>v-endpoint.point[i]),length=Math.hypot(...vector);
   if(!Number.isFinite(length)||length<=1e-9)throw Error("端点与方向辅助点坐标重合，请选择不同位置");
-  const sign=(end==="goal"?-1:1)*(reversed?-1:1);
-  return {mode:"two_points",endpoint_id,point_id:pointId,reversed,vector:vector.map(v=>sign*v/length)};
+  const sign=(pointOrder==="helper_to_endpoint"?-1:1)*(reversed?-1:1);
+  return {mode:"two_points",endpoint_id,point_id:pointId,reversed,point_order:pointOrder,vector:vector.map(v=>sign*v/length)};
 }
 function endpointOwner(id){
   if(!id)return null;
@@ -36,6 +38,7 @@ function endpointCapture(){
   return cloneEndpoint(endpointDraft);
 }
 function endpointAdopt(next,replace=false){
+  if(replace||next.stage!=="configure")closeDirectionEditor();
   if(replace||!endpointDirty){
     endpointDraft=next.endpoint_draft?cloneEndpoint(next.endpoint_draft):null;
     endpointDirty=false;
@@ -64,12 +67,21 @@ function endpointDisplayPipes(){
   });
 }
 function endpointChanged({rebuild=true}={}){
+  if(directionTarget&&endpointPipe(directionTarget.pipe_id)?.[directionTarget.end+"_id"]!==directionTarget.endpoint_id)closeDirectionEditor();
   if(!targetClamp())clampTarget=null;
   endpointDirty=true;if(rebuild){endpointCapture();endpointDisplayPipes();renderList();renderParameters();}
   renderCandidates();renderControls();schedule();
 }
-function endpointSelect(id,{scroll=false}={}){
+function endpointSelect(id,{scroll=false,source="list"}={}){
   const candidate=endpointCandidate(id);if(!candidate||candidate.kind!=="point"||candidate.stale)return;
+  if(pickingDirectionPoint()){
+    if(source!=="model")return;
+    try{twoPointDirection(endpointPipe(directionTarget.pipe_id),directionTarget.end,id);}
+    catch(error){$("directionError").textContent=error.message;$("directionError").hidden=false;return;}
+    directionPickedPointId=id;directionPointOrder="endpoint_to_helper";directionReversed=false;
+    selectedCandidateId=id;updateDirectionPreview();
+    setStatus(`方向辅助点：${candidate.name}`);renderCandidates();renderControls();schedule();return;
+  }
   if(clampTarget){selectClampPoint(id,{scroll});return;}
   if(endpointSlot){
     const owner=endpointOwner(id);
@@ -90,6 +102,7 @@ function endpointSelect(id,{scroll=false}={}){
   if(scroll)$("candidateList").querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
 }
 function endpointActivate(pipe,end){
+  closeDirectionEditor();
   clampTarget=null;
   endpointSlot={pipe_id:pipe.pipe_id,end};selectedCandidateId=pipe[end+"_id"]||null;
   inspected=endpointDraft.pipes.indexOf(pipe);renderList();renderCandidates();renderParameters();renderControls();schedule();
@@ -108,7 +121,7 @@ function renderEndpointPipes(){
     row.append(enabled,name,remove);card.append(row);
     const spec=element("select");spec.setAttribute("aria-label",`${pipe.pipe_id} 管径与材料`);
     for(const item of state.specs||[]){const option=element("option",item.label);option.value=item.id;spec.append(option);}
-    spec.value=pipe.pipe_spec;spec.disabled=busy;spec.onchange=()=>{endpointCapture();pipe.pipe_spec=spec.value;endpointDirty=true;endpointDisplayPipes();inspected=index;renderList();renderParameters();renderControls();};card.append(spec);
+    spec.value=pipe.pipe_spec;spec.disabled=busy;spec.onchange=()=>{if(directionTarget?.pipe_id!==pipe.pipe_id)closeDirectionEditor();endpointCapture();pipe.pipe_spec=spec.value;endpointDirty=true;endpointDisplayPipes();inspected=index;renderList();renderCandidates();renderParameters();renderControls();};card.append(spec);
     const ends=element("div",undefined,"endpoint-slots");
     for(const end of ["start","goal"]){
       const cell=element("div",undefined,"endpoint-cell"),candidate=endpointCandidate(pipe[end+"_id"]);
@@ -132,10 +145,13 @@ function renderCandidates(){
   $("candidatePanel").hidden=!visible;$("referenceSelection").hidden=!visible||!selectedCandidateId;
   if(!visible)return;
   const points=endpointDraft.candidates.filter(item=>item.kind==="point"&&!item.stale);
+  $("candidateList").hidden=$("candidateSearch").hidden=pickingDirectionPoint();
   $("candidateCount").textContent=points.length;
-  $("cancelEndpointSlot").hidden=!endpointSlot&&!clampTarget;
-  $("endpointTarget").textContent=clampTarget?"正在选择 "+clampTargetLabel():endpointSlot?`正在选择 ${endpointSlot.pipe_id} · ${endpointEndLabel(endpointSlot.end)}`:"先选择管路的起点、终点或卡扣端口";
-  $("endpointTarget").classList.toggle("active",!!endpointSlot||!!clampTarget);
+  $("cancelEndpointSlot").hidden=!directionTarget&&!endpointSlot&&!clampTarget;
+  $("endpointTarget").textContent=pickingDirectionPoint()
+    ?`正在选择 ${directionTarget.pipe_id} · ${directionTarget.end==="start"?"起点离开":"终点进入"}方向辅助点`
+    :clampTarget?"正在选择 "+clampTargetLabel():endpointSlot?`正在选择 ${endpointSlot.pipe_id} · ${endpointEndLabel(endpointSlot.end)}`:"";
+  $("endpointTarget").classList.toggle("active",pickingDirectionPoint()||!!endpointSlot||!!clampTarget);
   const refresh=endpointDraft.binding_refresh;$("referenceBindingStatus").hidden=!refresh;
   $("referenceBindingStatus").textContent=refresh?`上次读取：绑定候选保留 ${refresh.retained}，旧工程保留 ${refresh.legacy_retained}，失效 ${refresh.stale}；清除未使用旧候选 ${refresh.removed_unused}。${refresh.stale?"失效绑定需重新选择，不能用于规划。":""}${refresh.legacy_retained?"旧工程坐标已保留，不代表新来源已确认。":""}`:"";
   const query=$("candidateSearch").value.trim().toLocaleLowerCase(),list=$("candidateList");list.replaceChildren();
@@ -158,6 +174,7 @@ function renderCandidates(){
 }
 function planBlockMessage(){
   if(busy)return "后台操作尚未完成，请稍候。";
+  if(directionTarget)return "请先确定或取消当前方向。";
   const reasons=[],parts=state.environment_parts||[];
   if(!modelReady){
     const failed=parts.filter(part=>part.status==="error"),ready=parts.filter(part=>part.status==="ready").length;
@@ -183,11 +200,14 @@ function endpointControls(){
   $("chooseReferenceScope").hidden=!endpointDraft?.source;
   if(endpointDraft&&configure){
     const blockers=endpointDraft.pipes.filter(pipe=>pipe.enabled).flatMap(clampBlockers);
-    $("plan").disabled=busy||!modelReady||!endpointDraft.pipes.some(pipe=>pipe.enabled)||partDrafts.size>0||blockers.length>0;
-    $("inputHint").textContent=blockers[0]||"单击起点、终点或卡扣端口，再从列表或模型中选点。";
+    $("plan").disabled=busy||!!directionTarget||!modelReady||!endpointDraft.pipes.some(pipe=>pipe.enabled)||partDrafts.size>0||blockers.length>0;
+    $("saveDraft").disabled=busy||!!directionTarget;
+    $("inputHint").textContent=blockers[0]||"";
     $("emptyHint").hidden=endpointDraft.candidates.some(p=>p.kind==="point"&&!p.stale);
     $("emptyHint").textContent="读取参考点后，可在模型中直接选点配对。";
-    $("sceneSubtitle").textContent=clampTarget?"选择 "+clampTargetLabel():endpointSlot?`选择 ${endpointSlot.pipe_id} 的${endpointEndLabel(endpointSlot.end)} · 单击点即可填入`:"单击参考点查看，选择端点或卡扣端口后绑定";
+    $("sceneSubtitle").textContent=pickingDirectionPoint()
+      ?`选择 ${directionTarget.pipe_id} 的${directionTarget.end==="start"?"起点离开":"终点进入"}方向辅助点 · Esc 取消`
+      :clampTarget?"选择 "+clampTargetLabel():endpointSlot?`选择 ${endpointSlot.pipe_id} 的${endpointEndLabel(endpointSlot.end)} · 单击点即可填入`:"";
     $("modeLabel").textContent="端点与规格";
     if(endpointDirty)$("projectState").textContent="配置未保存";
   }
@@ -208,7 +228,7 @@ function drawEndpointCandidates(){
   const current=endpointDraft.pipes[inspected];
   if(current)for(const end of ["start","goal"]){
     const p=endpointCandidate(current[end+"_id"]);let direction=current[end+"_direction"];
-    if($("directionDialog").open&&directionTarget?.pipe_id===current.pipe_id&&directionTarget.end===end){
+    if(directionTarget?.pipe_id===current.pipe_id&&directionTarget.end===end){
       try{direction=readEndpointDirection();}catch{direction=null;}
     }
     if(p&&!p.stale&&!endpointDirectionStale(direction))endpointArrow(p.point,direction?.vector,end==="goal",end==="start"?"#087e70":"#b65427");
@@ -258,16 +278,16 @@ async function importReferenceScopes(scopeIds){
   if(result){endpointDirty=true;renderCandidates();renderControls();if(!modelReady)fitView();}
 }
 function openEndpointDirection(pipeId,end){
-  directionTarget={pipe_id:pipeId,end};directionReversed=false;const saved=endpointPipe(pipeId)?.[end+"_direction"];
+  const pipe=endpointPipe(pipeId),saved=pipe[end+"_direction"];
+  directionTarget={pipe_id:pipeId,end,endpoint_id:pipe[end+"_id"]};
+  directionReversed=false;endpointSlot=null;clampTarget=null;
+  directionPointOrder=saved?.point_order||(saved?.mode==="two_points"&&end==="goal"?"helper_to_endpoint":"endpoint_to_helper");
+  directionPickedPointId=saved?.point_id||null;
   inspected=endpointDraft.pipes.findIndex(pipe=>pipe.pipe_id===pipeId);
   $("directionTitle").textContent=`${pipeId} · ${end==="start"?"起点离开":"终点进入"}方向`;
   const lines=(endpointDraft?.candidates||[]).filter(p=>p.kind==="line"&&!p.stale);$("directionLine").replaceChildren();
   for(const line of lines){const option=element("option",line.name);option.value=line.id;option.title=line.tree_path||line.name;$("directionLine").append(option);}
   if(!lines.length){const option=element("option","当前来源没有方向直线");option.value="";$("directionLine").append(option);}
-  const points=(endpointDraft?.candidates||[]).filter(p=>p.kind==="point"&&!p.stale);$("directionPoint").replaceChildren();
-  const placeholder=element("option",points.length?"请选择方向辅助点":"当前来源没有候选点");placeholder.value="";$("directionPoint").append(placeholder);
-  for(const point of points){const source=[point.occurrence_path||point.document,point.tree_path].filter(Boolean).join(" / ");const option=element("option",`${point.name} · ${point.point.map(v=>Number(v.toFixed(2))).join(", ")} mm · ${source||point.id}`);option.value=point.id;option.title=source;$("directionPoint").append(option);}
-  $("directionPoint").value=saved?.point_id||"";
   const endpoint=endpointCandidate(endpointPipe(pipeId)?.[end+"_id"]);
   $("directionEndpoint").textContent=endpoint?`${endpointEndLabel(end)}：${endpoint.name} · ${endpoint.point.map(v=>Number(v.toFixed(2))).join(", ")} mm`:"请先选择端点";
   const vector=saved?.vector||[1,0,0],legacy=!!saved&&["vector","legacy"].includes(saved.mode);
@@ -280,11 +300,13 @@ function openEndpointDirection(pipeId,end){
   }
   if(saved?.mode==="line"&&!lines.some(p=>p.id===saved.line_id))$("directionLine").value="";
   if(saved?.mode==="two_points")directionReversed=!!saved.reversed;
-  $("directionError").hidden=true;$("directionDialog").showModal();updateDirectionPreview();
+  $("directionEditor").hidden=false;updateDirectionPreview();
+  renderList();renderParameters();renderCandidates();renderControls();
+  $("directionMode").focus();$("directionEditor").scrollIntoView({block:"nearest"});
 }
 function readEndpointDirection(){
   const mode=$("directionMode").value;let vector,line_id;
-  if(mode==="two_points")return twoPointDirection(endpointPipe(directionTarget?.pipe_id),directionTarget?.end,$("directionPoint").value,directionReversed);
+  if(mode==="two_points")return twoPointDirection(endpointPipe(directionTarget?.pipe_id),directionTarget?.end,directionPickedPointId,directionReversed,directionPointOrder);
   if(mode==="legacy"){
     const saved=endpointPipe(directionTarget?.pipe_id)?.[directionTarget?.end+"_direction"];
     if(!saved||!["vector","legacy"].includes(saved.mode))throw Error("请选择方向来源");
@@ -297,16 +319,32 @@ function readEndpointDirection(){
   const length=Math.hypot(...vector);if(!vector.every(Number.isFinite)||!Number.isFinite(length)||length<1e-10)throw Error("方向向量必须为有限数值，且不能全部为 0");
   vector=vector.map(v=>v/length*(directionReversed?-1:1));return {mode,vector,...(line_id?{line_id}:{})};
 }
+function renderDirectionPoint(){
+  const point=endpointCandidate(directionPickedPointId);
+  $("directionPickedPoint").textContent=point&&!point.stale
+    ?`${point.name} · ${point.point.map(v=>Number(v.toFixed(2))).join(", ")} mm`
+    :"请在模型中选择方向辅助点";
+}
+function closeDirectionEditor(){
+  if(!directionTarget)return false;
+  directionTarget=null;directionPickedPointId=null;$("directionEditor").hidden=true;return true;
+}
+function cancelDirectionEditor(){
+  if(!closeDirectionEditor())return false;
+  renderCandidates();renderControls();schedule();setStatus("已取消方向设置");return true;
+}
 function updateDirectionPreview(){
   const mode=$("directionMode").value;$("directionAxisBox").hidden=mode!=="axis";$("directionLineBox").hidden=mode!=="line";$("directionPointsBox").hidden=mode!=="two_points";$("directionLegacyBox").hidden=mode!=="legacy";
-  $("directionReverse").disabled=mode==="legacy";
+  if(mode==="two_points")renderDirectionPoint();
+  $("directionError").hidden=true;
+  $("directionReverse").disabled=mode==="legacy";$("directionConfirm").disabled=false;
   $("directionReverse").setAttribute("aria-pressed",String(directionReversed));
   try{const result=readEndpointDirection();
-    const fromHelper=(directionTarget?.end==="goal")!==directionReversed;
+    const fromHelper=(directionPointOrder==="helper_to_endpoint")!==directionReversed;
     const relation=mode==="two_points"?` · ${fromHelper?"辅助点 → 端点":"端点 → 辅助点"}`:"";
     $("directionPreview").textContent=`${directionTarget?.end==="start"?"离开起点":"进入终点"}：(${result.vector.map(v=>Number(v.toFixed(4))).join(", ")})${relation}${directionReversed?" · 已反向":""}`;
   }
-  catch(error){$("directionPreview").textContent=error.message;}
+  catch(error){$("directionPreview").textContent=error.message;$("directionConfirm").disabled=true;}
   schedule();
 }
 function bindEndpointControls(){
@@ -319,16 +357,15 @@ function bindEndpointControls(){
   $("referenceCancel").onclick=()=>$("referenceDialog").close();$("referenceScopeSearch").oninput=()=>renderReferenceScopes();
   $("chooseReferenceScope").onclick=()=>inspectReferenceSource(endpointDraft?.source?.path?{path:endpointDraft.source.path}:{active:true});
   $("candidateSearch").oninput=renderCandidates;
-  $("cancelEndpointSlot").onclick=()=>{endpointSlot=null;clampTarget=null;renderList();renderCandidates();renderControls();schedule();};
-  $("addDraftPipe").onclick=()=>{endpointCapture();let n=1;while(endpointPipe(`PIPE_${String(n).padStart(2,"0")}`))n++;
+  $("cancelEndpointSlot").onclick=()=>{if(cancelDirectionEditor())return;endpointSlot=null;clampTarget=null;renderList();renderCandidates();renderControls();schedule();};
+  $("addDraftPipe").onclick=()=>{closeDirectionEditor();endpointCapture();let n=1;while(endpointPipe(`PIPE_${String(n).padStart(2,"0")}`))n++;
     endpointDraft.pipes.push({pipe_id:`PIPE_${String(n).padStart(2,"0")}`,pipe_spec:state.specs[0]?.id||"metal_9",enabled:true,start_id:null,goal_id:null,start_direction:null,goal_direction:null,clamp_segments:[],config:{}});
     inspected=endpointDraft.pipes.length-1;endpointChanged();$("pipeList").lastElementChild?.scrollIntoView({block:"nearest"});
   };
-  $("saveDraft").onclick=()=>job("save_draft",{draft:endpointCapture()},"正在保存配置草稿…");
-  $("directionMode").onchange=()=>{directionReversed=false;updateDirectionPreview();};
-  for(const id of ["directionAxis","directionLine","directionPoint"])$(id).oninput=()=>{directionReversed=false;updateDirectionPreview();};
+  $("saveDraft").onclick=()=>job("save_draft",{draft:endpointCapture()},"正在保存配置…");
+  $("directionMode").onchange=()=>{directionReversed=false;directionPointOrder="endpoint_to_helper";updateDirectionPreview();renderCandidates();renderControls();};
+  for(const id of ["directionAxis","directionLine"])$(id).oninput=()=>{directionReversed=false;updateDirectionPreview();};
   $("directionReverse").onclick=()=>{directionReversed=!directionReversed;updateDirectionPreview();};
-  $("directionConfirm").onclick=()=>{try{const value=readEndpointDirection();endpointCapture();endpointPipe(directionTarget.pipe_id)[directionTarget.end+"_direction"]=value;$("directionDialog").close();endpointChanged();}catch(error){$("directionError").textContent=error.message;$("directionError").hidden=false;}};
-  $("directionCancel").onclick=()=>$("directionDialog").close();
-  $("directionDialog").onclose=()=>schedule();
+  $("directionConfirm").onclick=()=>{try{const target=directionTarget,value=readEndpointDirection();endpointCapture();endpointPipe(target.pipe_id)[target.end+"_direction"]=value;closeDirectionEditor();endpointChanged();}catch(error){$("directionError").textContent=error.message;$("directionError").hidden=false;}};
+  $("directionCancel").onclick=cancelDirectionEditor;
 }

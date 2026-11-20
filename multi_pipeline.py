@@ -785,6 +785,7 @@ def run_multi_pipe(
     write_html: bool = True,
 ) -> dict[str, Any]:
     """Run the real sequential multi-pipe flow using the existing stages."""
+    run_started = time.perf_counter()
     if isinstance(config_or_path, (str, Path)):
         from pipe_config import load_run_config
 
@@ -868,6 +869,7 @@ def run_multi_pipe(
                 # point it at the completed source when no copy is created.
                 settings.SPACE_JSON = reused_space_path
 
+            sections_started = time.perf_counter()
             planning_extra = float(getattr(settings, "MAIN2_EXTRA_CLEARANCE", 0.0))
             section_cache = (
                 section_polygons(space, "x", extra_clearance=planning_extra),
@@ -875,17 +877,6 @@ def run_multi_pipe(
                 section_polygons(space, "x"),
                 section_polygons(space, "y"),
             )
-            space_elapsed = time.perf_counter() - space_started
-            manifest["timing"] = {
-                "shared_space_seconds": float(space_elapsed),
-                "shared_space_reused": bool(reused_space_path is not None),
-            }
-            print(
-                f"[TIMING] shared_space_seconds={space_elapsed:.1f} "
-                f"reused={bool(reused_space_path is not None)}",
-                flush=True,
-            )
-
             validation_extra = float(getattr(settings, "ENGINEERING_VALIDATION_EXTRA_CLEARANCE", 2.0))
             if abs(validation_extra) <= 1e-12:
                 collision_sections = section_cache[2:]
@@ -894,7 +885,17 @@ def run_multi_pipe(
                     section_polygons(space, "x", extra_clearance=validation_extra),
                     section_polygons(space, "y", extra_clearance=validation_extra),
                 )
+            sections_done = time.perf_counter()
+            manifest["timing"] = {
+                "space_load_or_build_seconds": sections_started - space_started,
+                "section_preparation_seconds": sections_done - sections_started,
+                "shared_space_seconds": sections_done - space_started,
+                "shared_space_reused": reused_space_path is not None,
+            }
+            print(f"[TIMING] shared_space_seconds={sections_done - space_started:.1f} "
+                  f"reused={reused_space_path is not None}", flush=True)
             for index, pipe in enumerate(pipes):
+                pipe_started = time.perf_counter()
                 pipe_id = _pipe_id(pipe, index)
                 pipe_dir = run_dir / pipe_id
                 pipe_dir.mkdir(parents=True, exist_ok=False)
@@ -935,8 +936,9 @@ def run_multi_pipe(
                 # Publish the current pipe before a potentially long route search.
                 _write_json(run_dir / "manifest.json", manifest)
 
-                pipe_started = time.perf_counter()
-                planning_started = pipe_started
+                planning_started = time.perf_counter()
+                timing = {"setup": planning_started - pipe_started, "guide_checks": 0.0,
+                          "engineering": 0.0, "final_checks": 0.0}
                 planning_error = None
                 def pipe_progress(message, fraction):
                     record["progress"] = {"message": message, "fraction": fraction}
@@ -971,8 +973,16 @@ def run_multi_pipe(
                 except Exception as exc:
                     planning_error = f"planning failed: {exc}"
                     planning_result = {"routes": [], "error": planning_error}
+                    if hasattr(exc, "profile_timings"):
+                        planning_result["profile_timings"] = exc.profile_timings
+                profile_timings = planning_result.get("profile_timings", [])
+                if profile_timings:
+                    record["planning_profile_timings"] = profile_timings
                 planning_elapsed = time.perf_counter() - planning_started
+                timing["planning"] = planning_elapsed
+                write_started = time.perf_counter()
                 _write_pipe_result(pipe_dir, "planning", planning_result)
+                timing["result_write"] = time.perf_counter() - write_started
                 selected_guide = None
                 selected_engineered = None
                 selected_reports = None
@@ -1014,12 +1024,15 @@ def run_multi_pipe(
                     fraction = (.56+.25*attempt_index/max(1,len(candidates))
                                 if not recover_sleeves else .88)
                     pipe_progress(f"{phase} · 正在构建圆弧、胶管及铝套", fraction)
+                    checks_started = time.perf_counter()
                     guide_reports = _clearance_against_reserved(pipe, candidate, reserved)
                     guide_conflicts = _invalid_clearance_reports(guide_reports)
                     candidate_channel = _channel_width_report(
                         collision_model, candidate.get("path", []), pipe
                     )
                     candidate["channel_report"] = candidate_channel
+                    engineering_started = time.perf_counter()
+                    timing["guide_checks"] += engineering_started - checks_started
                     try:
                         engineered = engineer_pipe_route(
                             candidate,
@@ -1054,9 +1067,12 @@ def run_multi_pipe(
                         except Exception as diagnostic_exc:
                             engineered = None
                             failed_candidates[-1]["diagnostic_reason"] = str(diagnostic_exc)
+                    finally:
+                        timing["engineering"] += time.perf_counter() - engineering_started
                     if engineered is None:
                         continue
                     pipe_progress(f"{phase} · 正在校核环境、管间净空及卡扣", fraction+.02)
+                    checks_started = time.perf_counter()
                     final_reports = _clearance_against_reserved(pipe, engineered, reserved)
                     final_conflicts = _invalid_clearance_reports(final_reports)
                     engineered["channel_report"] = _channel_width_report(
@@ -1098,6 +1114,7 @@ def run_multi_pipe(
                         and not double_failures
                         and _engineering_is_formally_valid(engineered)
                     )
+                    timing["final_checks"] += time.perf_counter() - checks_started
                     if not formal:
                         queue_next_recovery(candidate, recovery_stage, guide_conflicts)
                         failed_candidates.append({
@@ -1141,6 +1158,7 @@ def run_multi_pipe(
                     if not slack_values or (recover_sleeves and deficit == 0.):
                         break
 
+                diagnostic_started = time.perf_counter()
                 if not selected_formal:
                     # Only after strict planning produced no candidate may an
                     # explicitly authorized hard-conflict search provide the
@@ -1168,6 +1186,10 @@ def run_multi_pipe(
                             )
                         except Exception as exc:
                             diagnostic_planning = {"routes": [], "error": str(exc)}
+                            if hasattr(exc, "profile_timings"):
+                                diagnostic_planning["profile_timings"] = exc.profile_timings
+                        if "profile_timings" in diagnostic_planning:
+                            record["diagnostic_profile_timings"] = diagnostic_planning["profile_timings"]
                         diagnostic_candidates = list(
                             diagnostic_planning.get("routes", [])
                             if isinstance(diagnostic_planning, Mapping)
@@ -1267,8 +1289,11 @@ def run_multi_pipe(
                         selected_engineered["channel_report"] = selected_guide["channel_report"]
 
                 pipe_progress("正在写入本管工程路线与净空校核记录", .96)
+                timing["diagnostics"] = time.perf_counter() - diagnostic_started if not selected_formal else 0.0
+                write_started = time.perf_counter()
                 _write_pipe_result(pipe_dir, "engineering", selected_engineered)
                 _write_pipe_result(pipe_dir, "clearance", selected_reports or [])
+                timing["result_write"] += time.perf_counter() - write_started
                 conflict_count = len(selected_engineered.get("inter_pipe_conflicts", []))
                 blocking_reasons = []
                 if record["input_point_conflicts"]:
@@ -1303,11 +1328,11 @@ def run_multi_pipe(
                         "当前固定顺序已穷尽本管路搜索；请示后再考虑调整管路顺序"
                         if not selected_formal else None
                     ),
-                    "timing_seconds": {
-                        "planning": float(planning_elapsed),
-                        "total": float(time.perf_counter() - pipe_started),
-                    },
+                    "timing_seconds": timing,
                 })
+                pipe_elapsed = time.perf_counter() - pipe_started
+                timing["other"] = pipe_elapsed - sum(timing.values())
+                timing["total"] = pipe_elapsed
                 print(
                     f"[TIMING] {pipe_id} planning_seconds={planning_elapsed:.1f} "
                     f"total_seconds={record['timing_seconds']['total']:.1f}",
@@ -1322,6 +1347,7 @@ def run_multi_pipe(
 
             # A clamp is a shared constraint: neither member is formally accepted
             # if the other member failed or their final pair fails the clamp check.
+            finalize_started = time.perf_counter()
             double_reports = _double_clamp_reports(
                 config, pipes_by_id,
                 {route['pipe_id']: route for route in engineered_routes},
@@ -1374,7 +1400,9 @@ def run_multi_pipe(
                 ],
             }
 
+            manifest["timing"]["aggregate_and_reports_seconds"] = time.perf_counter() - finalize_started
             if not skip_catia:
+                export_started = time.perf_counter()
                 catia_dir = run_dir / "catia"
                 catia_dir.mkdir(parents=True, exist_ok=True)
                 for pipe, route in reserved:
@@ -1386,6 +1414,7 @@ def run_multi_pipe(
                         bool(catia_visible),
                         bool(centerline_only),
                     )
+                manifest["timing"]["catia_export_seconds"] = time.perf_counter() - export_started
         manifest["status"] = (
             "completed"
             if all(record.get("status") == "completed" for record in manifest["pipes"])
@@ -1397,6 +1426,7 @@ def run_multi_pipe(
         _write_json(run_dir / "manifest.json", manifest)
         raise
 
+    manifest["timing"]["total_seconds"] = time.perf_counter() - run_started
     _write_json(run_dir / "manifest.json", manifest)
     return {"run_id": resolved_run_id, "run_dir": run_dir, "manifest": manifest, "routes": engineered_routes}
 

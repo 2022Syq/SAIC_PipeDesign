@@ -252,6 +252,7 @@ def test_two_point_candidate_bindings_and_reversal_round_trip(workbench, tmp_pat
                               "point_id": row["goal_id"], "reversed": True}
     row["goal_direction"] = {"mode": "two_points", "endpoint_id": row["goal_id"],
                              "point_id": row["start_id"], "reversed": False}
+    row["goal_direction"]["point_order"] = "endpoint_to_helper"
     saved = workbench.do_save_draft({"draft": local, "directory": str(tmp_path / "两点方向草稿")})
     workbench.do_open_project({"path": saved["path"]})
     restored = workbench.endpoint_draft["pipes"][0]
@@ -260,7 +261,8 @@ def test_two_point_candidate_bindings_and_reversal_round_trip(workbench, tmp_pat
     assert restored["start_direction"]["reversed"] is True
     assert restored["start_direction"]["vector"] == [-1, 0, 0]
     assert restored["goal_direction"]["point_id"] == row["start_id"]
-    assert restored["goal_direction"]["vector"] == [1, 0, 0]
+    assert restored["goal_direction"]["vector"] == [-1, 0, 0]
+    assert restored["goal_direction"]["point_order"] == "endpoint_to_helper"
 
 
 def test_switching_reference_file_keeps_old_bindings_stale_and_blocks_plan(workbench, monkeypatch):

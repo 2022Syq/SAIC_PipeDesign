@@ -33,6 +33,7 @@ function clampTargetLabel(){
   return clampTarget?clampTarget.pipe_id+" · "+targetClamp()?.name+" · "+clampPortLabels[clampTarget.port]:"";
 }
 function activateClamp(pipe,segment,port){
+  closeDirectionEditor();
   endpointCapture();endpointSlot=null;clampTarget={pipe_id:pipe.pipe_id,id:segment.id,port};
   selectedCandidateId=segment[port+"_id"];inspected=endpointDraft.pipes.indexOf(pipe);
   renderList();renderCandidates();renderParameters();renderControls();schedule();

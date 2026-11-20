@@ -1,4 +1,4 @@
-param([string]$PublishFolder = "发布_v3.41")
+param([string]$PublishFolder = "发布_v3.5")
 
 $ErrorActionPreference = "Stop"
 $exe = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "$PublishFolder\管路工作台\管路工作台.exe")).Path

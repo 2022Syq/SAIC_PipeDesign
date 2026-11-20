@@ -76,9 +76,11 @@ def _two_point_direction(direction, identity, candidates, end, label):
     delta = [b - a for a, b in zip(endpoint["point"], helper["point"])]
     if math.hypot(*delta) <= 1e-9:
         raise ValueError(f"{label}端点与方向辅助点坐标重合，请选择不同位置")
-    # The goal helper lies before the endpoint: the planner receives its
-    # entering travel direction, not the endpoint-to-helper geometry vector.
-    sign = (-1. if end == "goal" else 1.) * (-1. if reversed_direction else 1.)
+    # Untagged goals were saved with the pre-v3.5 helper-to-endpoint order.
+    order = direction.setdefault("point_order", "helper_to_endpoint" if end == "goal" else "endpoint_to_helper")
+    if order not in ("endpoint_to_helper", "helper_to_endpoint"):
+        raise ValueError(f"{label}两点方向的点序无效")
+    sign = (-1. if order == "helper_to_endpoint" else 1.) * (-1. if reversed_direction else 1.)
     direction.update(endpoint_id=endpoint_id, point_id=point_id,
                      vector=[sign * v for v in _unit(delta, f"{label}方向")])
 

@@ -5,7 +5,7 @@ const root=path.resolve(__dirname,".."),source=fs.readFileSync(path.join(root,"p
 const elements=new Map();
 function makeNode(text=""){
   return {value:"",hidden:false,textContent:text,children:[],attributes:{},dataset:{},style:{},open:false,
-    get options(){return this.children;},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},
+    get options(){return this.children;},showModal(){this.open=true;},close(){this.open=false;this.onclose?.();},focus(){},scrollIntoView(){},
     setAttribute(key,value){this.attributes[key]=value;},querySelector(){return null;},
     classList:{toggle(){}},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);}};
 }
@@ -72,24 +72,50 @@ vm.runInContext(`
   $('directionMode').value='axis';$('directionAxis').value='0,0,1';directionReversed=false;
   assert.deepEqual([...readEndpointDirection().vector],[0,0,1]);
   directionReversed=true;assert.equal(readEndpointDirection().vector[2],-1);
-  $('directionMode').value='two_points';directionTarget={pipe_id:'A',end:'start'};$('directionPoint').value='b';directionReversed=false;
+  $('directionMode').value='two_points';directionTarget={pipe_id:'A',end:'start'};directionPickedPointId='b';directionReversed=false;
   const twoPointStart=readEndpointDirection();assert.equal(twoPointStart.endpoint_id,'a');assert.equal(twoPointStart.point_id,'b');
   assert.deepEqual([...twoPointStart.vector],[1,0,0],'helper can be another occupied endpoint');
   directionReversed=true;assert.equal(readEndpointDirection().vector[0],-1);
-  directionTarget={pipe_id:'A',end:'goal'};$('directionPoint').value='a';directionReversed=false;
-  assert.equal(readEndpointDirection().vector[0],1,'goal automatically enters from helper toward endpoint');
-  directionReversed=true;assert.equal(readEndpointDirection().vector[0],-1);
-  directionTarget={pipe_id:'A',end:'start'};$('directionPoint').value='same-coordinate';
+  directionTarget={pipe_id:'A',end:'goal'};directionPickedPointId='a';directionReversed=false;
+  assert.equal(readEndpointDirection().vector[0],-1,'new goals use endpoint to helper');
+  directionReversed=true;assert.equal(readEndpointDirection().vector[0],1);
+  directionTarget={pipe_id:'A',end:'start'};directionPickedPointId='same-coordinate';
   assert.throws(()=>readEndpointDirection(),/坐标重合/,'different identities at the same position cannot form a direction');
-  $('directionPoint').value='line';assert.throws(()=>readEndpointDirection(),/辅助点/);
-  endpointCandidate('b').stale=true;$('directionPoint').value='b';assert.throws(()=>readEndpointDirection(),/辅助点/);endpointCandidate('b').stale=false;
+  directionPickedPointId='line';assert.throws(()=>readEndpointDirection(),/辅助点/);
+  endpointCandidate('b').stale=true;directionPickedPointId='b';assert.throws(()=>readEndpointDirection(),/辅助点/);endpointCandidate('b').stale=false;
   $('directionMode').value='vector';assert.throws(()=>readEndpointDirection(),/请选择方向来源/,'manual XYZ mode is unavailable');
   endpointDraft.pipes[0].start_direction={mode:'vector',vector:[0.6,0.8,0]};
   openEndpointDirection('A','start');assert.equal($('directionMode').value,'legacy');
   assert.equal($('directionLegacyBox').hidden,false);assert.equal($('directionReverse').disabled,true);
   assert.deepEqual([...readEndpointDirection().vector],[0.6,0.8,0],'legacy vector remains unchanged and read-only');
   assert.equal(readEndpointDirection().mode,'vector','opening legacy vector does not change stored mode');
-  $('directionDialog').close();
+  bindEndpointControls();
+  $('directionMode').value='two_points';$('directionMode').onchange();
+  assert.equal(pickingDirectionPoint(),true);
+  assert.equal($('directionEditor').hidden,false);
+  endpointSelect('b');assert.equal(directionPickedPointId,null,'list clicks cannot assign a direction helper');
+  endpointSelect(pickEndpointCandidate(100,0).id,{source:'model'});
+  assert.equal(directionPickedPointId,'b');assert.equal(readEndpointDirection().point_id,'b');
+  assert.equal(cancelDirectionEditor(),true);assert.equal($('directionEditor').hidden,true);
+  assert.equal(endpointDraft.pipes[0].start_direction.mode,'vector','cancel preserves the saved direction');
+  endpointDraft.pipes[0].goal_direction={mode:'two_points',endpoint_id:'b',point_id:'a',reversed:false,vector:[1,0,0]};
+  openEndpointDirection('A','goal');
+  assert.equal(readEndpointDirection().vector[0],1,'opening old goal preserves saved orientation');
+  endpointSelect('b',{source:'model'});assert.match($('directionError').textContent,/重合/);
+  assert.equal(directionPickedPointId,'a');
+  endpointSelect(pickEndpointCandidate(0,0).id,{source:'model'});
+  assert.equal(readEndpointDirection().point_order,'endpoint_to_helper');
+  assert.equal(readEndpointDirection().vector[0],-1);
+  $('directionReverse').onclick();assert.equal(readEndpointDirection().vector[0],1);
+  $('directionConfirm').onclick();assert.equal(directionTarget,null);
+  assert.equal(endpointPipe('A').goal_direction.point_order,'endpoint_to_helper');
+  assert.equal(endpointPipe('A').goal_direction.reversed,true);
+  openEndpointDirection('A','goal');activateClamp(endpointPipe('A'),endpointPipe('A').clamp_segments[0],'entry');
+  assert.equal(directionTarget,null);assert.equal(clampTarget.port,'entry');
+  openEndpointDirection('A','goal');assert.equal(clampTarget,null);
+  endpointActivate(endpointPipe('B'),'start');assert.equal(directionTarget,null);
+  openEndpointDirection('A','goal');endpointAdopt({endpoint_draft:endpointCapture(),stage:'configure'},true);
+  assert.equal(directionTarget,null,'opening a project with reused IDs clears pending input');
   $('directionMode').value='line';$('directionLine').value='line';directionReversed=false;
   assert.equal(readEndpointDirection().vector[1],-1);
   directionReversed=true;assert.equal(readEndpointDirection().vector[1],1);
@@ -124,10 +150,13 @@ assert.deepEqual(lines.slice(0,2),[["move",100,20],["line",100,-10]]);
 // Both browser scripts must parse, and the browser bindings must use this same selector.
 const app=fs.readFileSync(path.join(root,"pipe_ui/static/app.js"),"utf8");
 new vm.Script(app,{filename:"app.js"});
-assert.match(app,/if\(!last\.moved&&last\.candidate&&state\.stage==="configure"\)\{endpointSelect\(last\.candidate\.id/);
+assert.match(app,/endpointSelect\(last\.candidate\.id,\{scroll:true,source:"model"\}\)/);
 const html=fs.readFileSync(path.join(root,"pipe_ui/static/index.html"),"utf8");
 assert.match(html,/value="two_points">两点确定方向/);
 assert.doesNotMatch(html,/id="direction[XYZ]"|value="vector"/,'new/edit dialog has no manual XYZ inputs');
+assert.doesNotMatch(html,/id="directionPoint"/,'direction helper uses model selection rather than a dropdown');
+assert.match(html,/<section id="directionEditor"/);
+assert.doesNotMatch(html,/<dialog id="directionDialog"/);
 
 // Even a single recommended Part must be explicitly selected by the engineer.
 scope.referenceCalls=[];scope.job=async(action,args)=>{

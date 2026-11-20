@@ -266,6 +266,8 @@ def test_two_points_compute_start_leaving_goal_entering_and_reversal(reversed_di
     assert row["start_direction"]["endpoint_id"] == "p1"
     assert row["goal_direction"]["endpoint_id"] == "p2"
     assert row["start_direction"]["point_id"] == row["goal_direction"]["point_id"] == "helper"
+    assert row["start_direction"]["point_order"] == "endpoint_to_helper"
+    assert row["goal_direction"]["point_order"] == "helper_to_endpoint"
     assert draft["pipes"][0]["start_direction"]["vector"] == [999, 0, 0]
     pipe = build_config(json.loads(json.dumps(normalized))).pipes[0]
     assert pipe.start_dir == pytest.approx([sign * 10 * diagonal, sign * 10 * diagonal, 0])
@@ -282,6 +284,19 @@ def test_direction_helper_may_be_another_endpoint_and_reused_by_multiple_pipes()
     assert build_config(draft).pipes[0].start == (0, 0, 0)
 
 
+@pytest.mark.parametrize("reversed_direction,sign", [(False, 1), (True, -1)])
+def test_explicit_endpoint_to_helper_order_persists_for_new_goals(reversed_direction, sign):
+    draft = two_point_draft(reversed_direction)
+    draft["pipes"][0]["goal_direction"]["point_order"] = "endpoint_to_helper"
+    reopened = validate_draft(json.loads(json.dumps(validate_draft(draft))))
+    diagonal = 2 ** -.5
+    direction = reopened["pipes"][0]["goal_direction"]
+    assert direction["point_order"] == "endpoint_to_helper"
+    assert direction["vector"] == pytest.approx([-sign * diagonal, sign * diagonal, 0])
+    assert build_config(reopened).pipes[0].goal_dir == pytest.approx(
+        [200 - sign * 10 * diagonal, sign * 10 * diagonal, 0])
+
+
 @pytest.mark.parametrize("point_id", ["p1", "unused"])
 def test_two_points_reject_coincident_coordinates_even_for_distinct_objects(point_id):
     draft = two_point_draft()
@@ -294,6 +309,7 @@ def test_two_points_reject_coincident_coordinates_even_for_distinct_objects(poin
     ({"endpoint_id": "p2"}, "与当前端点不一致"),
     ({"point_id": "missing"}, "引用无效"),
     ({"reversed": "false"}, "反向状态格式无效"),
+    ({"point_order": "unknown"}, "点序无效"),
 ])
 def test_two_points_reject_invalid_identity_or_reversal(change, message):
     draft = two_point_draft()

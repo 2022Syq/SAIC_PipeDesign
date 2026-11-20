@@ -175,6 +175,35 @@ def test_channel_report_exposes_available_required_and_gap_widths():
     assert report["gap_mm"] == pytest.approx(12.0)
 
 
+def test_exhausted_search_retains_strict_and_diagnostic_timings(monkeypatch, tmp_path):
+    from main2 import make_profiles
+    from multi_pipeline import run_multi_pipe
+    from pipe_config import RunConfig
+
+    config = RunConfig.from_dict({"pipes": [{
+        "pipe_id": "A", "pipe_spec": "metal_9", "allow_hard_conflicts": True,
+        "start": [0, 0, 0], "goal": [300, 0, 0],
+        "start_dir": [10, 0, 0], "goal_dir": [310, 0, 0],
+    }]})
+    section = {"free_regions": [{"polygon": [[-400,-400], [400,-400], [400,400], [-400,400]]}]}
+    monkeypatch.setattr("main1.build_shared_space", lambda *args: {"x_sections": [section], "y_sections": [section]})
+
+    def fail_search(*args, **kwargs):
+        raise RuntimeError("unreachable")
+
+    monkeypatch.setattr("main2.build_joint_route", fail_search)
+    result = run_multi_pipe(config, output_root=tmp_path, skip_catia=True, write_html=False)
+    run_dir = result["run_dir"]
+    record = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))["pipes"][0]
+    planning = json.loads((run_dir / "A" / "planning.json").read_text(encoding="utf-8"))
+    assert planning["routes"] == []
+    assert planning["profile_timings"] == record["planning_profile_timings"]
+    for timings in (record["planning_profile_timings"], record["diagnostic_profile_timings"]):
+        assert [entry["name"] for entry in timings] == [p.name for p in make_profiles()]
+        assert all(entry["status"] == "failed" and entry["seconds"] >= 0 for entry in timings)
+    assert result["routes"][0]["exportable"] is False
+
+
 def test_planning_space_cache_key_tracks_cad_and_space_inputs(tmp_path):
     source = tmp_path / "body.igs"
     source.write_text("v1", encoding="utf-8")
