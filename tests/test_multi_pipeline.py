@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -312,6 +313,25 @@ def test_installation_slack_preference_among_formal_guides(monkeypatch, tmp_path
     monkeypatch.setattr("main3.engineer_pipe_route", engineer)
     result = run_multi_pipe(config, output_root=tmp_path, skip_catia=True, write_html=False)
     assert result["routes"][0]["name"] == str(chosen)
+
+
+def test_natural_hose_turn_can_trade_limited_length_without_rewarding_detours_or_extra_slack():
+    from multi_pipeline import finished_route_rank
+
+    def route(length, turn, *, natural=True, soft=0):
+        radians = math.radians(turn)
+        controls = [[0, 0, 0], [1, 0, 0], [10, 0, 0], [10+math.cos(radians), math.sin(radians), 0]]
+        part = {"kind": "hose", "segments": [{"control_points": controls}],
+                "spline_report": {"is_straight": False, "slack_mm": 51., "minimum_mm": 45.}}
+        return {"engineered_length": length, "metal_bend_count": 4, "collision_report": {"soft_bad_segments": soft},
+                "hose_layout": {"components": [part], "position_search": {
+                    "termination": "natural_bend" if natural else "slack_reshape", "source_bends_replaced": 1}}}
+
+    direct = finished_route_rank(route(1186., 0.))
+    assert finished_route_rank(route(1209., 60.)) < direct
+    assert finished_route_rank(route(1250., 8.)) > direct
+    assert finished_route_rank(route(1209., 60., natural=False)) > direct
+    assert finished_route_rank(route(1170., 60., soft=1)) > direct
 
 
 def test_corridor_search_receives_certified_neighbours_after_all_local_retries(monkeypatch, tmp_path):

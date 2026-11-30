@@ -301,7 +301,7 @@ def refresh_route(route, pipe, entry, model=None):
     result.pop("legacy_hose_length_mm", None)
     # These old meshes/reports must not leak into saved results after an edit.
     for key in ("tube_mesh", "component_meshes", "hard_conflicts", "inter_pipe_conflicts",
-                "hard_conflict_components", "collision_report", "double_clamp_reports"):
+                "hard_conflict_components", "collision_report", "double_clamp_reports", "channel_report"):
         result.pop(key, None)
     hose = next(c for c in components if c["kind"] == "hose")
     entry = {**entry, "position_s_mm": (hose["start_s"]+hose["end_s"])/2,
@@ -323,6 +323,9 @@ def refresh_route(route, pipe, entry, model=None):
         ui_environment_checked=model is not None)
     if model is not None:
         from main2 import joint_validate_path, hard_conflict_report
+        from multi_pipeline import _channel_width_report
+        if all(hasattr(model, field) for field in ("x_sections", "y_sections", "x_values", "y_values", "_nearest_index")):
+            result["channel_report"] = _channel_width_report(model, result["engineered_path"], pipe)
         result["collision_report"] = joint_validate_path(model, sampled, sample_step=sample_step)
         conflicts = hard_conflict_report(model, sampled, sample_step=sample_step)
         result["hard_conflicts"] = conflicts["segments"]

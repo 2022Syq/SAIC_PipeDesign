@@ -150,3 +150,35 @@ def test_first_plan_grows_a_short_hose_seed_to_take_a_turn_above_the_metal_cap()
     assert hose["length_mm"] > 75.*math.pi/2.
     assert hose["spline_report"]["minimum_radius_lower_bound_mm"] > 75.
     validate_catia_route_geometry(route)
+
+
+def test_short_endpoint_arms_can_share_the_turn_with_a_hose_on_either_side():
+    from multi_pipeline import finished_route_rank
+
+    points = [[-30., 0., 0.], [0., 0., 0.], [260., 160., 0.], [260., 190., 0.]]
+    pipe, guide = make_pipe(points, {"hose_length_mm": 101.})
+    original = main3.engineer_pipe_route(guide, pipe, "#fff")
+    assert original["hose_bend_count"] == 0
+    alternatives = list(main3.endpoint_hose_candidates(guide, original, pipe))
+    assert {r["endpoint_hose_support"]["side"] for r in alternatives} == {"start", "goal"}
+    # On this 305 mm diagonal both ends can spread the turn over more than
+    # 200 mm of hose; accepting the shortest feasible stock misses these fits.
+    assert all(r["component_segments"][2]["length_mm"] > 200. for r in alternatives)
+    for route in alternatives:
+        assert route["metal_bend_count"] < original["metal_bend_count"]
+        assert route["constraint_report"]["valid"] and route["geometry_report"]["valid"]
+        assert route["geometry_report"]["goal_tangent_error_deg"] < 1e-4
+        assert route["geometry_report"]["start_tangent_error_deg"] < 1e-4
+        hose = next(c for c in route["component_segments"] if c["kind"] == "hose")
+        assert hose["length_mm"] > 100.
+        assert hose["spline_report"]["minimum_radius_lower_bound_mm"] > 45.
+    assert min([original, *alternatives], key=finished_route_rank) is not original
+
+
+def test_straight_route_needs_no_terminal_hose_bend():
+    points = [[0., 0., 0.], [30., 0., 0.], [370., 0., 0.], [400., 0., 0.]]
+    pipe, guide = make_pipe(points, {"hose_length_mm": 101.})
+    original = main3.engineer_pipe_route(guide, pipe, "#fff")
+    assert original["engineered_length"] == pytest.approx(400.)
+    assert original["hose_bend_count"] == 0
+    assert not list(main3.endpoint_hose_candidates(guide, original, pipe))

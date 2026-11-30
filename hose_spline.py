@@ -561,7 +561,7 @@ def build_native_hose(start, end, start_tangent, end_tangent, tensions, outer_di
     return _certify_hose(candidate, outer_diameter, minimum_length, reference_segments, tolerance)
 
 
-def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_length=100.):
+def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_length=100., *, unit_tensions=False):
     """Fit fixed endpoints/G1 tangents. Closeness to the guide is a preference."""
     if not .1 <= float(tolerance) <= 2.:
         raise ValueError("胶管形状偏好参考值须在 0.1–2 mm 内")
@@ -585,7 +585,7 @@ def fit_planar_hose(original_segments, outer_diameter, tolerance=1., minimum_len
                               and np.linalg.norm(np.cross(piece.end-p, (q-p)/chord)) <= 1e-10
                               and np.dot(piece.direction, (q-p)/chord) > 1-1e-12
                               for piece in curve.pieces)
-        if straight_source:
+        if straight_source or unit_tensions:
             candidates = [catia_quintic(p, q, t, u, (1., 1.), plane=plane)]
         else:
             stations = np.linspace(0., curve.length, 65)

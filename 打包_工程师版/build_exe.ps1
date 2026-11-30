@@ -2,7 +2,7 @@
     [string]$Python = "D:\Miniforge3\envs\occ\python.exe",
     [switch]$SkipCadData,
     [switch]$SkipExamplePoints,
-    [string]$PublishFolder = "发布_v3.5"
+    [string]$PublishFolder = "发布_v3.52"
 )
 
 $ErrorActionPreference = "Stop"
@@ -68,7 +68,7 @@ Copy-Item -LiteralPath (Join-Path $projectRoot "pipe_ui\static") -Destination (J
 
 # v3.1 ships the finalized small case as one complete, unchanged directory.
 # SkipCadData only skips the older base dataset; it does not omit this case.
-if ($PublishFolder -in @("发布_v3.1", "发布_v3.2", "发布_v3.4", "发布_v3.41", "发布_v3.5")) {
+if ($PublishFolder -in @("发布_v3.1", "发布_v3.2", "发布_v3.4", "发布_v3.41", "发布_v3.5", "发布_v3.52")) {
     $caseSource = Join-Path $projectRoot "model\v3.1_九球案例"
     if (Test-Path -LiteralPath $caseSource -PathType Container) {
         $caseModelRoot = Join-Path $publishApp "model"
@@ -114,7 +114,7 @@ foreach ($guideName in @("使用说明.md")) {
 }
 $docDestination = Join-Path $publishApp "doc"
 New-Item -ItemType Directory -Path $docDestination -Force | Out-Null
-foreach ($recordName in @("项目技术说明.md", "版本与变更记录.md", "项目清理记录.md", "v3_工艺约束补充与判定清单.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md", "v3.2_决策与实施规划.md", "v3.4_胶管规划.md", "v3.41_胶管选位与验证.md", "v3.5_规划性能与方向点验证.md")) {
+foreach ($recordName in @("项目技术说明.md", "版本与变更记录.md", "项目清理记录.md", "v3_工艺约束补充与判定清单.md", "v3_实施与验证记录.md", "v3.1_实施与决策日志.md", "v3.2_决策与实施规划.md", "v3.4_胶管规划.md", "v3.41_胶管选位与验证.md", "v3.5_规划性能与方向点验证.md", "v3.52_胶管承弯与九球复验.md")) {
     $sourceRecord = Join-Path $projectRoot ("doc\" + $recordName)
     $content = [IO.File]::ReadAllText($sourceRecord).Replace("../打包_工程师版/使用说明.md", "../使用说明.md")
     [IO.File]::WriteAllText((Join-Path $docDestination $recordName), $content, [Text.UTF8Encoding]::new($false))

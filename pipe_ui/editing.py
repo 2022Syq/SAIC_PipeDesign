@@ -303,6 +303,19 @@ def measured_hose(route):
             "slack_mm": None if chord is None else length-chord, "valid": length > 100.+1e-8}
 
 
+def _slide_spans(layout, route_length, minimum):
+    yield layout
+    if not layout or layout["handle"] != "center":
+        return
+    # The move handle supplies the old hose length. Try that length first,
+    # then move the two sleeves farther apart around the same spatial target.
+    limit = 2 * min(layout["center"], route_length - layout["center"])
+    span = max(layout["length"], minimum)
+    while span < limit - 1e-6:
+        span = min(limit, span * 1.25)
+        yield {**layout, "length": span}
+
+
 def replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled, progress):
     import settings
     from .progress import report as report_progress
@@ -333,10 +346,13 @@ def replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled,
     if cancelled():
         raise ValueError("已取消局部重规划，原路线和草稿保留")
     progress("正在用原铝套轴线及相邻固定点之间的空间搜索胶管")
-    candidates = iter_hose_candidates(source, targets=targets, layout=layout,
-            minimum_length=float(entry.get("min_length_mm", 100.)),
-            tolerance=float(pipe.engineering_parameters.get("hose_fit_tolerance_mm", 1.)), cancelled=cancelled,
-            axis_allowed=axis_allowed, local_edit=True)
+    minimum = float(entry.get("min_length_mm", 100.))
+    def trials():
+        for span in _slide_spans(layout, curve.length, minimum):
+            yield from iter_hose_candidates(source, targets=targets, layout=span, minimum_length=minimum,
+                tolerance=float(pipe.engineering_parameters.get("hose_fit_tolerance_mm", 1.)),
+                cancelled=cancelled, axis_allowed=axis_allowed, local_edit=True)
+    candidates = trials()
     for index, candidate in enumerate(candidates, 1):
         if cancelled():
             raise ValueError("已取消局部重规划，原路线和草稿保留")
@@ -345,9 +361,6 @@ def replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled,
         candidate.pop("local_fixed_stations", None)
         candidate.pop("legacy_hose_length_mm", None)
         candidate.update(editor_waypoints=copy.deepcopy(editors), ordered_waypoints=copy.deepcopy(ordered))
-        if layout:
-            candidate["requested_hose_layout"] = {**entry, "position_s_mm": layout["center"],
-                                                  "hose_length_mm": layout["length"]}
         try:
             candidate = refresh_route(candidate, pipe, hose_entry(candidate, pipe), model)
             material = hose_material_report(candidate, checked_targets) if checked_targets else {"valid": True, "max_error_mm": 0.}
@@ -364,6 +377,8 @@ def replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled,
             failure = str(exc)
             continue
         after = measured_hose(candidate)
+        if layout:
+            candidate["requested_hose_layout"] = hose_entry(candidate, pipe)
         stage = "固定铝套轴线" if candidate.get("hose_replan_stage") == "fixed_axes" else "重建相邻铝管"
         route_error = max((p["distance_mm"] for p in candidate["editor_waypoint_report"]["points"]), default=0.)
         candidate["optimization_report"] = {"method": "local_hose_replan", "stage": stage,
@@ -382,14 +397,15 @@ def replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled,
 
 
 def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled, progress):
-    """Search fresh guides and return the first completely verified route."""
+    """Rebuild around the edit, compare quick guides and use wider grids on failure."""
     from dataclasses import replace
     from time import perf_counter
     from .progress import report as report_progress
 
     import settings
+    from multi_pipeline import finished_route_rank
     from main2 import DualSectionModel, build_joint_route, make_profiles, norm
-    from main3 import engineer_pipe_route, physical_bends, SleeveLayoutSearchError
+    from main3 import engineer_pipe_route, endpoint_hose_candidates, physical_bends, SleeveLayoutSearchError
     from .engineering import check_pairs, hose_entry, refresh_route, valid_after_edit, warnings_for
 
     def check_cancel():
@@ -411,7 +427,8 @@ def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled
                                                 "min_length_mm", "sleeve_length_mm") if key in request})
     layout = hose_layout_request(draft)
     if layout:
-        entry.update(position_s_mm=layout["center"], hose_length_mm=layout["length"])
+        entry.update(hose_length_mm=layout["length"])
+        entry.pop("position_s_mm", None)
         entry.pop("position_ratio", None)
     checked_targets = merge_handle_target(editors, source, layout)
     hose_targets = [{"role": row["hose_role"], "point": row["point"]} for row in checked_targets]
@@ -446,10 +463,39 @@ def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled
     attempts = []
     guides = set()
     sleeve_guides = []
+    best = best_rank = None
+    preferred = pipe.engineering_parameters.get("hose_slack_preferred", False)
+
+    # A saved center station belongs to the old assembly. Its spatial position
+    # remains mandatory after a rebuild even if the new upstream metal changes length.
+    if layout and layout["handle"] == "center":
+        label = "按原路线重设胶管中心"
+        progress(f"全线重新规划：{label}")
+        trial = {"stage": label}
+        attempts.append(trial)
+        try:
+            local = replan_hose(route, pipe, space, model, all_routes, config, draft, cancelled, progress)
+        except ValueError as exc:
+            check_cancel()
+            trial["reason"] = str(exc)
+        else:
+            report = local["optimization_report"]
+            before_warnings = warnings_for(route)
+            report.update(method="ordered_whole_route_replan", stage=label, attempts=attempts,
+                          before_length_mm=source.length, after_length_mm=local["engineered_length"],
+                          before_bends=route.get("metal_bend_count", 0), after_bends=local["metal_bend_count"],
+                          before_hose_ratio=ratio,
+                          after_hose_ratio=hose_entry(local, pipe)["position_s_mm"]/local["engineered_length"],
+                          warnings_before=before_warnings, all_warnings_before_count=len(before_warnings),
+                          all_warnings_after_count=len(report["warnings_after"]),
+                          elapsed_seconds=perf_counter()-started)
+            return local
 
     def guide_trials():
         for stage_index, (label, profile, options) in enumerate(stages):
             check_cancel()
+            if stage_index >= 3 and best is not None:
+                return
             progress(f"全线重新规划：{label}")
             report_progress(f"全线搜索方案 {stage_index+1}/{len(stages)} · {label}",
                    25+50*stage_index/len(stages))
@@ -475,34 +521,49 @@ def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled
                 continue
             guides.add(signature)
             yield trial, guide, False
+        if best is not None:
+            return
         for source_trial, guide in sleeve_guides:
             trial = {"stage": source_trial["stage"]+"（胶管与铝套重建）", "profile": source_trial["profile"]}
             attempts.append(trial)
             yield trial, guide, True
 
-    for trial, guide, recover_sleeves in guide_trials():
-        check_cancel()
-        label = trial["stage"]
-        progress(f"{label}：正在校核真实圆弧、胶管及铝套")
-        phase = perf_counter()
-        try:
-            candidate = engineer_pipe_route(guide, planning_pipe, route.get("route_color", "#2563eb"),
-                collision_model=search_model, recover_sleeves=recover_sleeves,
-                **({"reserved_hose_routes": reserved} if recover_sleeves and reserved else {}),
-                replan={"ordered_waypoints": search_points,
-                    "hose_targets": hose_targets,
-                    "replan_hose_ratio": ratio, "cancelled": cancelled, "clamp_companions": reserved})
-        except (RuntimeError, ValueError) as exc:
+    replan = {"ordered_waypoints": search_points, "hose_targets": hose_targets,
+              "replan_hose_ratio": ratio, "cancelled": cancelled, "clamp_companions": reserved}
+
+    def engineered_trials():
+        for trial, guide, recover_sleeves in guide_trials():
             check_cancel()
-            if isinstance(exc, SleeveLayoutSearchError) and not recover_sleeves:
-                sleeve_guides.append((trial, guide))
-            trial.update(engineering_seconds=perf_counter()-phase, reason=str(exc))
-            continue
-        trial["engineering_seconds"] = perf_counter()-phase
+            label = trial["stage"]
+            progress(f"{label}：正在校核真实圆弧、胶管及铝套")
+            phase = perf_counter()
+            try:
+                candidate = engineer_pipe_route(guide, planning_pipe, route.get("route_color", "#2563eb"),
+                    collision_model=search_model, recover_sleeves=recover_sleeves,
+                    **({"reserved_hose_routes": reserved} if recover_sleeves and reserved else {}),
+                    replan=replan)
+            except (RuntimeError, ValueError) as exc:
+                check_cancel()
+                if isinstance(exc, SleeveLayoutSearchError) and not recover_sleeves:
+                    sleeve_guides.append((trial, guide))
+                trial.update(engineering_seconds=perf_counter()-phase, reason=str(exc))
+                continue
+            trial["engineering_seconds"] = perf_counter()-phase
+            yield trial, candidate, recover_sleeves
+            if not recover_sleeves and not hose_targets:
+                for variant in endpoint_hose_candidates(guide, candidate, planning_pipe, search_model, replan=replan):
+                    check_cancel()
+                    alternative = {"stage": label+"（端部胶管承弯）", "profile": trial["profile"]}
+                    attempts.append(alternative)
+                    yield alternative, variant, False
+
+    for trial, candidate, recover_sleeves in engineered_trials():
+        label = trial["stage"]
+        search_result = candidate.get("hose_layout", {}).get("position_search")
         candidate.update(editor_waypoints=copy.deepcopy(editors), ordered_waypoints=copy.deepcopy(ordered),
                          edit_settings=edit_settings({"tolerance_mm": .1}))
         if layout:
-            candidate["requested_hose_layout"] = copy.deepcopy(entry)
+            candidate["requested_hose_layout"] = hose_entry(candidate, pipe)
         elif route.get("requested_hose_layout"):
             candidate["requested_hose_layout"] = copy.deepcopy(route["requested_hose_layout"])
         if checked_targets:
@@ -530,6 +591,12 @@ def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled
             failures = [message for r in rejected for message in warnings_for(r)]
             trial["reason"] = "；".join(failures) or "整管几何、途径点或导出硬约束未通过"
             continue
+        if search_result:
+            candidate["hose_layout"]["position_search"] = search_result
+        rank = finished_route_rank(candidate, preferred)
+        if best_rank is not None and rank >= best_rank:
+            continue
+        best_rank, best = rank, candidate
         before, after = warnings_for(route), warnings_for(candidate)
         report = candidate["editor_waypoint_report"]
         new_ratio = hose_entry(candidate, pipe)["position_s_mm"]/candidate["engineered_length"]
@@ -545,6 +612,13 @@ def replan_route(route, pipe, space, model, all_routes, config, draft, cancelled
             "warnings_before": before, "warnings_after": after,
             "all_warnings_before_count": len(before), "all_warnings_after_count": len(after),
         }
-        return candidate
+        if hose_targets or recover_sleeves or (
+            candidate["metal_bend_count"] == 0 and candidate.get("hose_bend_count") == 0
+            and not rank[0] and rank[1] == 0.
+        ):
+            break
+    if best is not None:
+        best["optimization_report"]["elapsed_seconds"] = perf_counter()-started
+        return best
     reasons = "；".join(f"{item['stage']}：{item['reason']}" for item in attempts if item.get("reason"))
     raise ValueError(f"本次网格和工程候选已试完，未找到通过整根硬约束的路线。{reasons}。原路线和草稿保留。")

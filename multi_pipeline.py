@@ -648,6 +648,38 @@ def _engineering_is_formally_valid(route: Any) -> bool:
     return not _route_has_hard_conflict(route)
 
 
+def finished_route_rank(route, prefer_slack=False):
+    """Compare verified assemblies in millimetres, including the turn carried by a hose."""
+    import settings
+
+    layout = route.get("hose_layout", {})
+    search = layout.get("position_search", {})
+    natural = search.get("termination") == "natural_bend" and search.get("source_bends_replaced", 0) > 0
+    credit = deficit = 0.
+    for part in layout.get("components", []):
+        if part["kind"] != "hose":
+            continue
+        report = part.get("spline_report") or {}
+        if prefer_slack and "slack_mm" in report:
+            deficit = max(deficit, settings.HOSE_SLACK_RECOMMENDED_MM - report["slack_mm"])
+        if not natural or report.get("is_straight", True):
+            continue
+        # Native Connect end tangents follow its first and last control edges.
+        # A parallel-axis bulge earns zero; a detour cannot earn more than one
+        # quarter turn at the actual hose specification's minimum radius.
+        controls = part["segments"][0]["control_points"]
+        start = [b-a for a, b in zip(controls[0], controls[1])]
+        end = [b-a for a, b in zip(controls[-2], controls[-1])]
+        end_product = math.hypot(*start) * math.hypot(*end)
+        if end_product:
+            cosine = sum(a*b for a, b in zip(start, end)) / end_product
+            turn = math.acos(max(0., min(1., cosine)))
+            credit += float(report["minimum_mm"]) * turn
+    length = route.get("engineered_length", float("inf"))
+    crosses_soft = (route.get("collision_report") or {}).get("soft_bad_segments", 0) > 0
+    return crosses_soft, deficit, length-credit, route.get("metal_bend_count", 0), length
+
+
 def _direct_guide_engineering(candidate: dict[str, Any], pipe: Any, reason: str) -> dict[str, Any]:
     """Represent a guide route as a display-only diagnostic polyline.
 
@@ -802,7 +834,7 @@ def run_multi_pipe(
     pipes_by_id = {_pipe_id(pipe, index): pipe for index, pipe in enumerate(pipes)}
     from main1 import build_shared_space
     from main2 import DualSectionModel, export_html as export_guide_html, plan_pipe_routes, section_polygons
-    from main3 import SleeveLayoutSearchError, engineer_pipe_route, export_engineering_html
+    from main3 import SleeveLayoutSearchError, endpoint_hose_candidates, engineer_pipe_route, export_engineering_html
     from main4 import create_catia_part
     import settings
 
@@ -1000,28 +1032,28 @@ def run_multi_pipe(
 
                 # Append sleeve retries behind every original guide. A previously
                 # acceptable route therefore keeps its original priority and shape.
-                attempts = [(candidate, None) for candidate in candidates]
+                attempts = [(candidate, None, None) for candidate in candidates]
                 staged_recovery = _accepts_keyword(engineer_pipe_route, "recovery_stage")
                 corridor_recovery = _accepts_keyword(engineer_pipe_route, "reserved_hose_routes")
                 corridor_guides = set()
 
                 def queue_next_recovery(candidate, stage, guide_conflicts):
                     if stage == "short":
-                        attempts.append((candidate, "extended"))
+                        attempts.append((candidate, "extended", None))
                     elif stage == "extended" and corridor_recovery and not guide_conflicts:
                         key = (tuple(map(tuple, candidate["path"])), bool(candidate.get("allow_soft")))
                         if key not in corridor_guides:
                             corridor_guides.add(key)
-                            attempts.append((candidate, "corridor"))
+                            attempts.append((candidate, "corridor", None))
 
-                for attempt_index, (candidate, recovery_stage) in enumerate(attempts):
+                for attempt_index, (candidate, recovery_stage, prepared) in enumerate(attempts):
                     recover_sleeves = recovery_stage is not None
-                    if recover_sleeves and selected_formal and (not prefer_slack or best_hose_rank[0] == 0.):
+                    if recover_sleeves and selected_formal and best_hose_rank[1] == 0.:
                         break
                     phase = {"short": "短程套轴重建", "extended": "扩展套轴重建",
                              "corridor": "搜索胶管通道", "all": "重建铝套及胶管"}.get(recovery_stage)
-                    phase = phase or f"工程曲线候选 {attempt_index+1}/{len(candidates)}"
-                    fraction = (.56+.25*attempt_index/max(1,len(candidates))
+                    phase = phase or ("端部弯胶管" if prepared else "工程曲线候选")
+                    fraction = (.56+.25*min(1., attempt_index/max(1,len(candidates)))
                                 if not recover_sleeves else .88)
                     pipe_progress(f"{phase} · 正在构建圆弧、胶管及铝套", fraction)
                     checks_started = time.perf_counter()
@@ -1034,7 +1066,7 @@ def run_multi_pipe(
                     engineering_started = time.perf_counter()
                     timing["guide_checks"] += engineering_started - checks_started
                     try:
-                        engineered = engineer_pipe_route(
+                        engineered = prepared or engineer_pipe_route(
                             candidate,
                             pipe,
                             color=candidate.get("color", "#2563eb"),
@@ -1046,9 +1078,15 @@ def run_multi_pipe(
                                if recover_sleeves and getattr(pipe, "double_clamp_constraints", ())
                                and _accepts_keyword(engineer_pipe_route, "replan") else {}),
                         )
+                        if not recover_sleeves and prepared is None and not guide_conflicts:
+                            # Keep the original in competition even if an adjusted
+                            # terminal turn subsequently fails channel or pair checks.
+                            attempts[attempt_index+1:attempt_index+1] = [
+                                (dict(candidate), None, variant) for variant in
+                                endpoint_hose_candidates(candidate, engineered, pipe, collision_model)]
                     except Exception as exc:
                         if isinstance(exc, SleeveLayoutSearchError) and not recover_sleeves:
-                            attempts.append((candidate, "short" if staged_recovery else "all"))
+                            attempts.append((candidate, "short" if staged_recovery else "all", None))
                         else:
                             queue_next_recovery(candidate, recovery_stage, guide_conflicts)
                         failed_candidates.append({
@@ -1132,19 +1170,12 @@ def run_multi_pipe(
                             "double_clamp_reports": double_reports,
                         })
                         continue
-                    slack_values = [
-                        part["spline_report"]["slack_mm"]
+                    measured_hose = any(
+                        "slack_mm" in (part.get("spline_report") or {})
                         for part in engineered.get("hose_layout", {}).get("components", [])
-                        if part["kind"] == "hose" and "slack_mm" in (part.get("spline_report") or {})
-                    ]
-                    # Compare the finished assemblies from the original guides. Once
-                    # the optional allowance is met, extra slack has no value.
-                    deficit = 0.
-                    if prefer_slack and slack_values:
-                        deficit = max(0., settings.HOSE_SLACK_RECOMMENDED_MM - min(slack_values))
-                    soft_crossing = engineered.get("collision_report", {}).get("soft_bad_segments", 0) > 0
-                    rank = (deficit, soft_crossing, engineered.get("engineered_length", float("inf")),
-                            engineered.get("metal_bend_count", 0))
+                        if part["kind"] == "hose"
+                    )
+                    rank = finished_route_rank(engineered, prefer_slack)
                     if best_hose_rank is not None and rank >= best_hose_rank:
                         continue
                     best_hose_rank = rank
@@ -1155,7 +1186,7 @@ def run_multi_pipe(
                     selected_engineered["diagnostic_only"] = False
                     selected_engineered["formal_valid"] = True
                     selected_engineered["exportable"] = True
-                    if not slack_values or (recover_sleeves and deficit == 0.):
+                    if not measured_hose or (recover_sleeves and rank[1] == 0.):
                         break
 
                 diagnostic_started = time.perf_counter()

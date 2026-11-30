@@ -92,18 +92,24 @@ def center_intervals(runs, hose, sleeve, back, reference=None, axis_windows=None
 
 
 def natural_bend_stations(curve, runs, bends, seed, sleeve, back, preferred, *,
-                         axis_windows, reference=None, fixed_center=None, prefer_slack=0.):
+                         axis_windows, reference=None, fixed_center=None, prefer_slack=0., terminal_side=None):
     """Place both sleeves on original straight supports bracketing existing planar turns."""
     from hose_spline import plane_from_axes
 
     options = {}
     for i, (left, corner_in, origin, axis) in enumerate(runs):
         for j in range(i+1, len(runs)):
+            if (terminal_side == "start" and i != 0) or (terminal_side == "goal" and j != len(runs)-1):
+                continue
             corner_out, right, next_origin, next_axis = runs[j]
             turns = [(a, b, angle) for a, b, angle in bends
                      if a >= corner_in-1e-6 and b <= corner_out+1e-6]
             if not turns or (reference and (reference[0] < corner_in-1e-6 or reference[1] > corner_out+1e-6)):
                 continue
+            turn_angle = sum(angle for _, _, angle in turns)
+            # Net sleeve-axis rotation excludes turns that cancel on an S-bend.
+            # The same quarter-turn cap is used when comparing finished routes.
+            axis_turn = np.degrees(np.arccos(np.clip(np.dot(axis, next_axis), 0., 1.)))
             try:
                 plane = plane_from_axes(origin, next_origin, axis, next_axis)
             except ValueError:
@@ -141,11 +147,14 @@ def natural_bend_stations(curve, runs, bends, seed, sleeve, back, preferred, *,
                         # behind its endpoint chord (the final certificate also checks this).
                         if min(np.dot(q-p, axis), np.dot(q-p, next_axis)) > 0:
                             source_slack = body-np.linalg.norm(q-p)
+                            # Try the existing turns before minimizing hose stock:
+                            # a short sleeve span can fit a shallow kink while a
+                            # larger nearby turn needs a longer flexible body.
                             rank = (prefer_slack > 0 and source_slack < prefer_slack,
-                                    round(body, 5), -len(turns), -sum(t[2] for t in turns),
+                                    -round(axis_turn, 5), -len(turns), round(body, 5),
                                     abs(center-preferred), center)
                             key = round(center, 6), round(body, 6)
-                            options[key] = (rank, center, body, len(turns))
+                            options[key] = (rank, center, body, len(turns), turn_angle)
                         if body >= high-1e-7:
                             break
                         body = min(high, body*1.25)

@@ -95,7 +95,7 @@ def _straight_axis(pieces):
     return {"type": "line", "start": start.tolist(), "end": end.tolist()}
 
 
-def construct_layout(source_segments, layout, specs, tolerance=1.0):
+def construct_layout(source_segments, layout, specs, tolerance=1.0, *, unit_tensions=False):
     """Replace only hose curves; preserve fixed metal geometry and immutable fit references."""
     from pipe_ui.geometry import RouteCurve
     from hose_spline import fit_planar_hose
@@ -118,7 +118,7 @@ def construct_layout(source_segments, layout, specs, tolerance=1.0):
             pieces = [_straight_axis([p]) if p["type"] == "spline" else p for p in pieces]
         elif item["kind"] == "hose":
             spline, report = fit_planar_hose(pieces, spec["outer_diameter"], tolerance,
-                                             minimum_length=max(100., float(item.get("minimum_length_mm", 100.))))
+                minimum_length=max(100., float(item.get("minimum_length_mm", 100.))), unit_tensions=unit_tensions)
             pieces = [spline]
             item["spline_report"] = report
         length = RouteCurve(pieces).length

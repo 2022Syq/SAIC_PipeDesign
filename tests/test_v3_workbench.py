@@ -418,6 +418,67 @@ def test_full_route_fallback_keeps_the_hose_interface_target():
     assert candidate["formal_valid"] and hose_material_report(candidate, [p])["valid"]
 
 
+@pytest.mark.parametrize("whole_route", [False, True])
+def test_slide_can_lengthen_a_hose_to_put_both_sleeves_outside_an_obstacle_zone(monkeypatch, whole_route):
+    from pipe_ui.editing import measured_hose, replan_hose, replan_route
+    from test_pipe_ui import straight_pipe
+
+    model = replan_test_model()
+    pipe, route = straight_pipe(model=model)
+    source = copy.deepcopy(route)
+    # The body can pass through the middle of this interval; both sleeve axes
+    # must lie outside it. The previous 101 mm span cannot reach both supports.
+    monkeypatch.setattr("main3._sleeve_axis_distance", lambda p, *a, **k:
+                        (35. if abs(p[0]-300.) < 68. else 80., "obstacle"))
+    draft = {"kind": "hose", "center": 300., "length": 101., "handle": "center"}
+    search = replan_route if whole_route else replan_hose
+    result = search(route, pipe, {}, model, [route], RunConfig((pipe,)), draft, lambda: False, lambda _: None)
+    assert route == source and result["formal_valid"]
+    assert result["optimization_report"]["waypoint_max_error_mm"] <= .1
+    assert measured_hose(result)["length_mm"] > 136.
+    assert result["requested_hose_layout"]["hose_length_mm"] == pytest.approx(measured_hose(result)["length_mm"])
+    if whole_route:
+        assert 0 < result["optimization_report"]["after_hose_ratio"] < 1
+
+
+def test_whole_route_edit_compares_quick_guides_before_returning_a_verified_candidate(monkeypatch):
+    import math
+    import main2
+    import main3
+    from pipe_ui.editing import replan_route
+    from pipe_ui.engineering import refresh_route
+    from test_pipe_ui import curved_hose_pipe, open_model
+
+    model = open_model()
+    pipe, original = curved_hose_pipe(model)
+    # Both routes turn through the same right angle with tangential sleeves.
+    # The second one takes a broader inside corner while still hitting the waypoint.
+    radius = 120.
+    segments = [
+        {"type": "line", "start": [0, 0, 0], "end": [180, 0, 0]},
+        {"type": "arc", "start": [180, 0, 0], "end": [300, 120, 0], "center": [180, 120, 0],
+         "radius": radius, "angle_deg": 90.},
+        {"type": "line", "start": [300, 120, 0], "end": [300, 300, 0]},
+    ]
+    entry = {**pipe.pipe_segments[0], "position_s_mm": 180.+math.pi*radius/4, "hose_length_mm": math.pi*radius/2}
+    shorter = refresh_route({"pipe_id": pipe.pipe_id, "segments": segments}, pipe, entry, model)
+    assert shorter["formal_valid"] and shorter["engineered_length"] < original["engineered_length"]
+    calls = []
+    def plan(*args, **kwargs):
+        calls.append(1)
+        return {"name": str(len(calls)), "path": [[0, 0, 0], [len(calls), 0, 0], [300, 300, 0]],
+                "search": {"expanded_nodes": 0}}
+    monkeypatch.setattr(main2, "build_joint_route", plan)
+    monkeypatch.setattr(main3, "engineer_pipe_route", lambda guide, *a, **kw:
+                        copy.deepcopy(shorter if guide["name"] == "2" else original))
+    draft = {"points": [{"id": "W", "station": 50., "point": [50., 0., 0.]}]}
+    chosen = replan_route(original, pipe, {}, model, [original], RunConfig((pipe,)), draft,
+                          lambda: False, lambda _: None)
+    assert len(calls) == 3
+    assert chosen["engineered_length"] == pytest.approx(shorter["engineered_length"])
+    assert chosen["editor_waypoint_report"]["valid"] and chosen["formal_valid"]
+
+
 @pytest.mark.parametrize("handle,target", [("center", 438.), ("start", 383.), ("end", 493.)])
 def test_hose_apply_previews_then_accepts_local_candidate(bench, tmp_path, monkeypatch, handle, target):
     from test_pipe_ui import straight_pipe

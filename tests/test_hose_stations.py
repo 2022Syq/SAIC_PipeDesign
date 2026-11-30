@@ -88,3 +88,27 @@ def test_fixed_station_outside_route_and_missing_reference_owner_cannot_pass():
         assert any(f["rule"] == "hose_position_out_of_bounds" for f in rejected["hard_failures"])
     missing = layout(source, [ENTRY], hose_reference_intervals={1: (150., 180.)})
     assert not missing["valid"] and missing["hard_failures"][0]["rule"] == "hose_reference_coverage"
+
+
+def test_automatic_hose_extends_to_the_existing_major_turn():
+    # The 15-degree XY turn fits a short stock body. The subsequent ~80-degree
+    # XZ turn needs a longer hose. A single planar hose cannot cross both.
+    points = np.array([[-470., -45., 0.], [-300., 0., 0.], [0., 0., 0.], [40., 0., 225.]])
+    source = main3.build_line_arc_route(points, 15., 90., 4., 90.)
+    result = layout(source["segments"], [{**ENTRY, "hose_length_mm": 101.}], search_hose_shapes=True)
+    hose = next(c for c in result["components"] if c["kind"] == "hose")
+    assert result["valid"], result["hard_failures"]
+    assert result["position_search"]["source_bend_angle_deg"] == pytest.approx(main3.turn_angle_degrees(*points[1:]))
+    assert hose["length_mm"] > 101.
+    assert hose["spline_report"]["minimum_radius_lower_bound_mm"] > 45.
+
+
+def test_opposite_turns_do_not_outscore_the_underlying_change_of_direction():
+    # Replacing both opposite turns would give an S-curve with parallel sleeves.
+    # Either individual 45-degree turn actually changes the end direction.
+    points = np.array([[-230., 0., 0.], [0., 0., 0.], [70., 70., 0.], [300., 70., 0.]])
+    source = main3.build_line_arc_route(points, 15., 90., 4., 90.)
+    result = layout(source["segments"], [{**ENTRY, "hose_length_mm": 101.}], search_hose_shapes=True)
+    assert result["valid"], result["hard_failures"]
+    assert result["position_search"]["source_bends_replaced"] == 1
+    assert result["position_search"]["source_bend_angle_deg"] == pytest.approx(45.)
